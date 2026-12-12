@@ -2,7 +2,7 @@ from dataclasses import replace
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
-from freehand import goals, session
+from freehand import goalnotes, goals, session
 from repl_driver import Driver, wait_until
 
 
@@ -206,3 +206,75 @@ def test_model_cannot_replace_an_unfinished_goal(tmp_path):
     finally:
         driver.quit()
         model.close()
+
+
+def test_goal_notebook_restores_a_peer_handoff_on_resume(tmp_path):
+    coordination = tmp_path / "gpu-use.md"
+    coordination.write_text("Freehand requested a pilot window.\n")
+    model = FakeResponses([
+        [call("note", 1, action="save", id="gpu-handoff", kind="commitment",
+              text="Read the peer reply and verify capacity for the pilot.", watch_file="gpu-use.md")],
+        [say("GOAL BLOCKED: Awaiting the GPU handoff.")],
+        [call("bash", 2, command="cat gpu-use.md")],
+        [call("note", 3, action="resolve", id="gpu-handoff", evidence="Codex released the slot at 16:20.")],
+        [say("GOAL COMPLETE: The peer confirmed release.")],
+        [say("Ordinary reply.")],
+    ])
+    session.save_setting("api_base", model.url)
+    session.save_setting("session_titles", "off")
+    directory = session.create(tmp_path, interactive=True)
+    driver = Driver(directory, tmp_path)
+    try:
+        driver.send("/goal Coordinate the GPU handoff\r")
+        wait_until(lambda: "Goal blocked" in driver.out, what="goal waiting for the peer")
+        driver.wait_idle()
+        goal = goals.GoalFile(directory).load()
+        saved = goalnotes.Notebook(directory, goal.id, tmp_path).load()
+        assert saved["gpu-handoff"].watch == str(coordination)
+        assert not saved["gpu-handoff"].resolution
+        assert [tool["name"] for tool in model.requests[0]["tools"]] == ["bash", "note"]
+        assert "Saved goal notes" not in str(model.requests[0]["input"])
+        driver.quit()
+        driver = None
+
+        coordination.write_text("Codex released the slot at 16:20.\n")
+        driver = Driver(directory, tmp_path)
+        driver.send("/goal resume\r")
+        wait_until(lambda: "Goal complete" in driver.out, what="completion after the peer replied")
+        driver.wait_idle()
+        digest = str(model.requests[2]["input"])
+        assert "gpu-handoff (commitment; watched file changed)" in digest
+        assert "Codex released the slot at 16:20." not in digest
+        assert "Codex released the slot at 16:20." in str(model.requests[3]["input"])
+        assert str(model.requests[3]["input"]).count("Saved goal notes") == 1
+        resolved = goalnotes.Notebook(directory, goal.id, tmp_path).load()["gpu-handoff"]
+        assert resolved.resolution == "Codex released the slot at 16:20."
+        driver.turn("A regular message after the goal.")
+        assert [tool["name"] for tool in model.requests[5]["tools"]] == ["bash", "create_goal"]
+        assert str(model.requests[5]["input"]).count("Saved goal notes") == 1
+    finally:
+        if driver is not None:
+            driver.quit()
+        model.close()
+
+
+def test_goal_notebook_reminds_once_per_due_check_or_file_change(tmp_path, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(goalnotes.time, "time", lambda: now)
+    notebook = goalnotes.Notebook(tmp_path, "first-goal", tmp_path)
+    assert notebook.reminder() is None
+    args = {"action": "save", "id": "handoff", "kind": "commitment", "text": "Check for a peer reply.",
+            "watch_file": "gpu-use.md", "check_in_seconds": 5}
+    assert notebook.tool(args)[0]
+    assert notebook.reminder() is None
+    now = 106.0
+    assert "check due" in notebook.reminder()
+    assert notebook.reminder() is None
+    (tmp_path / "gpu-use.md").write_text("reply")
+    assert "watched file changed" in notebook.reminder()
+    assert notebook.reminder() is None
+    assert notebook.tool(args)[0]
+    assert notebook.reminder() is None
+    assert not notebook.tool({**args, "blocked_by": ["missing"]})[0]
+    assert notebook.tool({"action": "list", "id": "handoff"})[0]
+    assert goalnotes.Notebook(tmp_path, "other-goal", tmp_path).load() == {}

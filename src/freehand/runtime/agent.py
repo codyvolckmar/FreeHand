@@ -340,6 +340,31 @@ CREATE_GOAL = {
     },
 }
 GOAL_CREATED = "Goal set. Freehand will continue working toward it when this terminal session is idle."
+GOAL_NOTE = {
+    "type": "function",
+    "name": "note",
+    "description": (
+        "Keep goal memory across compaction and resume. Save significant findings, blockers and unfinished "
+        "commitments with stable IDs and evidence. Save again to replace a note and rearm any check. "
+        "List notes, or resolve an ID with evidence of the outcome."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["save", "list", "resolve"]},
+            "id": {"type": "string", "description": "Short stable ID. Omit to list a page."},
+            "kind": {"type": "string", "enum": ["finding", "blocker", "commitment"]},
+            "text": {"type": "string", "description": "What matters and the next step, if any."},
+            "evidence": {"type": "string", "description": "Receipt, file, or verified outcome. Required to resolve."},
+            "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Other saved note IDs."},
+            "watch_file": {"type": "string", "description": "Local file whose next change is worth checking."},
+            "check_in_seconds": {"type": "integer", "description": "When to remind you to recheck."},
+            "offset": {"type": "integer", "description": "Next page offset returned by list."},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
+}
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -774,6 +799,9 @@ class Agent:
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.goal_creator: Callable[[str], str | None] | None = None
+        self.goal_note_tool: Callable[[dict[str, Any]], tuple[bool, str]] | None = None
+        self.goal_note_reminder: Callable[[bool], str | None] | None = None
+        self._restore_goal_notes = False
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -785,7 +813,9 @@ class Agent:
     @property
     def tools(self) -> list[dict[str, Any]]:
         specs = tool_specs(self.user)
-        if self.goal_creator is not None:
+        if self.goal_note_tool is not None:
+            specs.append(GOAL_NOTE)
+        elif self.goal_creator is not None:
             specs.append(CREATE_GOAL)
         return specs
 
@@ -1066,6 +1096,8 @@ class Agent:
         self.context_est = t1
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         viewed = viewed_images(old, items) if when != "between turns" else None
+        if self.goal_note_reminder is not None and not viewed and (len(items) < before or t1 < t0):
+            self._restore_goal_notes = True
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
@@ -1509,6 +1541,7 @@ class Agent:
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
                               reason=reason, fallback=not opts["enabled"])
+        self._restore_goal_notes = self.goal_note_reminder is not None
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
@@ -1733,12 +1766,19 @@ class Agent:
                 self.compact_context()
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
-            if progress is not None:
-                note = progress.note()
-                if note:
-                    self.append_note(note)
-                    self.journal("progress_reminder", count=progress.sent)
-                    self.save_transcript()
+            progress_note = progress.note() if progress is not None else None
+            reminder = self.goal_note_reminder
+            goal_note = reminder(self._restore_goal_notes) if reminder is not None else None
+            self._restore_goal_notes = False
+            if progress_note:
+                self.append_note(progress_note)
+                self.journal("progress_reminder", count=progress.sent)
+            if goal_note:
+                # Notebook text can come from workspace evidence. Keep it at task-data authority.
+                self.items.append(self.provider.user([{"type": "input_text", "text": goal_note}]))
+                self.journal("goal_note_reminder")
+            if progress_note or goal_note:
+                self.save_transcript()
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
@@ -1764,6 +1804,7 @@ class Agent:
                     self.edited_pending = False
                     self.save_transcript()
                     self.save_meta()
+                    self._restore_goal_notes = self.goal_note_reminder is not None
                     continue
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
@@ -1845,6 +1886,7 @@ class Agent:
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
+                note_ok = False
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
@@ -1862,6 +1904,8 @@ class Agent:
                             result = self.tool_bash(args, k)
                         elif name == "create_goal" and self.goal_creator is not None:
                             result = self.goal_creator(args["objective"]) or GOAL_CREATED
+                        elif name == "note" and (note_tool := self.goal_note_tool) is not None:
+                            note_ok, result = note_tool(args)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -1871,8 +1915,11 @@ class Agent:
                         self.journal("tool_error", tool=name, error=result[:3000])
                 if name == "create_goal":
                     self.journal("tool_result", tool=name, ok=result == GOAL_CREATED, text=result)
+                if name == "note":
+                    self.journal("tool_result", tool=name, ok=note_ok, text=result)
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                self.observe("tool_end", name=name, args=args, result=result,
+                             **({"ok": note_ok} if name == "note" else {}))
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):

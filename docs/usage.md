@@ -152,6 +152,15 @@ pauses the goal. `/goal resume` continues a paused or blocked goal. The default 
 Use `/goal budget N` to raise the total and then resume if the budget was reached. Reopening an active goal in the
 terminal continues it when idle. A fork starts without an active goal.
 
+During an active goal turn, the model can use `note` to save findings, blockers, and commitments with short IDs
+and evidence. It can link notes through those IDs, list notes, or mark them resolved. Each goal's notes live in
+`<session>/.state/goal-notes/<goal-id>.json`, where they survive compaction and terminal restarts.
+
+Freehand restores a short digest when the goal resumes or the transcript is shortened. Notes can also request
+a check at a given time or watch a local file for changes. Freehand checks at model-call boundaries and surfaces
+the reminder once per change or deadline. The model can save the note again to rearm it. File contents stay
+on disk until the model reads them. Ordinary turns have no notebook tool or automatic reminders.
+
 ## What the model is given
 
 The first message of a session carries the environment (cwd, OS, shell, date, git root), your own

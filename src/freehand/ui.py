@@ -41,8 +41,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, contextwindow, export, goals, hooks, inputs, meter,
-                      selfupdate, session, style, tui, usercommands)
+from freehand import (__version__, brand, cli, connections, contextwindow, export, goalnotes, goals, hooks, inputs,
+                      meter, selfupdate, session, style, tui, usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import GOAL_CREATED, Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -888,7 +888,7 @@ class Renderer:
             self.tool_file, self._tail = data.get("output"), (None, [])
             self.tool_start(data["name"], data["args"])
         elif kind == "tool_end":
-            self.tool_end(data["name"], data["args"], str(data["result"]))
+            self.tool_end(data["name"], data["args"], str(data["result"]), ok=data.get("ok"))
         elif kind == "compaction_start":
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
@@ -1051,7 +1051,7 @@ class Renderer:
         if name == "bash":
             self.spinner.start("running")
 
-    def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
+    def tool_end(self, name: str, args: dict[str, Any], result: str, *, ok: bool | None = None) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
@@ -1072,8 +1072,15 @@ class Renderer:
                 self.c.print(head)
             self.output_lines(body, "" if self.live or ok else status)
             self.last_output = (head, result)
+        elif name == "note":
+            self.note_result(args, result, bool(ok))
         else:
             self.result(name, args, name == "create_goal" and result == GOAL_CREATED, result.splitlines()[:3])
+
+    def note_result(self, args: dict[str, Any], result: str, ok: bool) -> None:
+        if ok and args.get("action") == "list":
+            result = "Listed goal notes."
+        self.result("note", args, ok, result.splitlines()[:3])
 
     def end_group(self) -> None:
         """The run of commands is over: it becomes its summary line (printed now where it could not be drawn live)."""
@@ -1255,6 +1262,9 @@ class Renderer:
         elif k == "create_goal":
             result = entry.get("result") or {}
             self.result(k, entry["args"], result.get("ok") is True, str(result.get("text", "")).splitlines()[:3])
+        elif k == "note":
+            result = entry.get("result") or {}
+            self.note_result(entry["args"], str(result.get("text", "")), result.get("ok") is True)
         elif k in ("bash", "apply_patch", "view_image"):
             r = entry.get("result") or {}
             ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
@@ -1347,6 +1357,7 @@ class Interactive:
         self.goal_file.close()
         self.goal_file = goals.GoalFile(session_dir)
         self.goal_state = None
+        self.goal_notebook: goalnotes.Notebook | None = None
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1997,11 +2008,45 @@ class Interactive:
         except OSError as exc:
             if self.goal_state is not None:
                 self.goal_state = replace(self.goal_state, status="paused")
+            self.goal_notebook = None
+            self.agent.goal_note_tool = self.agent.goal_note_reminder = None
             self.say(f"Could not save the session goal. {exc}", "err")
             return False
+        if not goal or goal.status != "active" or not self.goal_state or self.goal_state.id != goal.id:
+            self.goal_notebook = None
+            self.agent.goal_note_tool = self.agent.goal_note_reminder = None
         self.goal_state = goal
         self.refresh()
         return True
+
+    def bind_goal_notes(self, goal: goals.Goal) -> None:
+        with self.queue_lock:
+            current = self.goal_state
+            if not current or current.id != goal.id or current.status != "active" or self.goal_file.lock is None:
+                return
+            if self.goal_notebook is None:
+                try:
+                    workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+                    self.goal_notebook = goalnotes.Notebook(self.dir, goal.id, workdir)
+                except ValueError as exc:
+                    self.say(str(exc), "warn")
+                    return
+            notebook = self.goal_notebook
+
+            def tool(args: dict[str, Any]) -> tuple[bool, str]:
+                with self.queue_lock:
+                    if self.goal_notebook is not notebook or self.stopping:
+                        return False, "This goal is no longer active."
+                    return notebook.tool(args)
+
+            def reminder(restore: bool) -> str | None:
+                with self.queue_lock:
+                    if self.goal_notebook is notebook and not self.stopping:
+                        return notebook.reminder(restore)
+                    return None
+
+            self.agent.goal_note_tool = tool
+            self.agent.goal_note_reminder = reminder
 
     def edit_goal(self) -> goals.Goal | None:
         if not self.goal_file.acquire():
@@ -2237,6 +2282,8 @@ class Interactive:
             self.fresh = False
         t0 = time.time()
         try:
+            if goal:
+                self.bind_goal_notes(goal)
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
@@ -2269,6 +2316,9 @@ class Interactive:
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
             return False
+        finally:
+            self.agent.goal_note_tool = None
+            self.agent.goal_note_reminder = None
         ready.wait()
         self.agent.tools_gate = None
         self.finish_snapshot()

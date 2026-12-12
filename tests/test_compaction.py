@@ -10,6 +10,7 @@ import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text
+from freehand.goalnotes import Notebook
 from freehand.runtime import compaction as c, providers
 
 
@@ -86,6 +87,35 @@ def test_disabled_keeps_existing_behavior(tmp_path):
         assert a.items[:len(before)] == before
         assert not list(a.out_dir.glob("compaction-*.json"))
         assert "compaction_usage" not in a.meta
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_compaction_restores_durable_goal_notes_outside_the_summary(tmp_path, manual):
+    replies = [[say("I can check that next.")]]
+    if not manual:
+        replies.insert(0, [say("A checkpoint that leaves out the handoff.")])
+    server = FakeResponses(replies)
+    try:
+        a, _ = agent(tmp_path, server.url)
+        notebook = Notebook(a.h, "active-goal", tmp_path)
+        assert notebook.tool({"action": "save", "id": "gpu-pilot", "kind": "commitment",
+                              "text": "Look for Codex's reply before scheduling the pilot."})[0]
+        assert notebook.reminder()
+        assert notebook.reminder() is None
+        a.goal_note_tool, a.goal_note_reminder = notebook.tool, notebook.reminder
+        original_prompt = a.prompt
+        if manual:
+            (a.h / "transcript.json").write_text(json.dumps({"items": [user("Recent request")]}))
+        assert a.run_turn(interactive=True) == ("replied", "I can check that next.")
+        assert len(server.requests) == (1 if manual else 2)
+        if not manual:
+            assert "gpu-pilot" not in str(server.requests[0]["input"])
+            assert not server.requests[0].get("tools")
+        assert any(item.get("role") == "user" and "gpu-pilot (commitment)" in c.text(item["content"])
+                   for item in server.requests[-1]["input"])
+        assert a.prompt == original_prompt
     finally:
         server.close()
 

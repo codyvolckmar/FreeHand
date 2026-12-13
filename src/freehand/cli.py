@@ -1350,6 +1350,80 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def cmd_agents(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    from freehand import agents, session
+    if args.team_session:
+        directory = session.find(args.team_session)
+    elif os.environ.get("FREEHAND_SESSION"):
+        directory = Path(os.environ["FREEHAND_SESSION"])
+    else:
+        found = session.for_cwd(Path.cwd())
+        directory = found[0]["path"] if found else None
+    if directory is None or not (directory / "session.json").is_file():
+        print("No Freehand session found. Pass --session SESSION or run from a Freehand tool.", file=sys.stderr)
+        return 2
+    try:
+        team = agents.Team(directory)
+        action = args.action
+        if action == "_worker":
+            return agents.run_worker(team)
+        if action == "spawn":
+            active = os.environ.get("FREEHAND_SESSION")
+            inherit = active and Path(active).resolve() == directory.resolve()
+            model = args.model or (os.environ.get("FREEHAND_ACTIVE_MODEL") if inherit else None)
+            effort = args.effort or (os.environ.get("FREEHAND_ACTIVE_EFFORT") if inherit and not args.model else None)
+            result = team.spawn(args.name, sys.stdin.read() if args.text == "-" else args.text,
+                                model, effort)
+        elif action in ("send", "assign"):
+            result = team.send(args.name, sys.stdin.read() if args.text == "-" else args.text,
+                               task=action == "assign")
+        elif action in ("interrupt", "close"):
+            result = team.stop(args.name, action)
+        elif action == "list":
+            result = team.members()
+        elif action == "inbox":
+            result = team.inbox(args.after)
+        else:
+            if not 0 <= args.timeout <= 60:
+                raise ValueError("Use a wait timeout between 0 and 60 seconds.")
+            after = args.after
+            if after is None:
+                from freehand.runtime.agent import read_json
+                after = int(read_json(directory / ".state" / "meta.json", {}).get("team_mail_id") or 0)
+            result = team.wait(after, args.timeout)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+        print(f"Freehand agents: {exc}", file=sys.stderr)
+        return 1
+
+
+def agents_parser(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--session", dest="team_session", metavar="SESSION", help="session ID or prefix")
+    sub = p.add_subparsers(dest="action", required=True)
+    spawn = sub.add_parser("spawn", help="start a worker with its own conversation")
+    spawn.add_argument("name")
+    spawn.add_argument("text", help="task text, or - to read it from stdin")
+    spawn.add_argument("--model", help="model on the same connection")
+    spawn.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh", "max"])
+    for action, help_text in (("send", "send a message to a teammate"), ("assign", "start a follow-up task")):
+        command = sub.add_parser(action, help=help_text)
+        command.add_argument("name")
+        command.add_argument("text", help="message text, or - to read it from stdin")
+    sub.add_parser("list", help="list teammates, session IDs and status")
+    inbox = sub.add_parser("inbox", help="read a page of received messages")
+    inbox.add_argument("--after", type=int, default=0, help="show messages after this ID")
+    wait = sub.add_parser("wait", help="wait for the next inbox update")
+    wait.add_argument("--after", type=int, help="wait after this message ID (default: the session's last delivered ID)")
+    wait.add_argument("--timeout", type=float, default=20, help="seconds to wait (up to 60)")
+    sub.add_parser("interrupt", help="stop a worker's current task").add_argument("name")
+    sub.add_parser("close", help="close a worker and keep its session").add_argument("name")
+    sub.add_parser("_worker", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_agents)
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
@@ -1390,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
+    agents_parser(sub.add_parser("agents", help="delegate work and exchange messages with local agents"))
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "ollama", *KEY_SERVICES,

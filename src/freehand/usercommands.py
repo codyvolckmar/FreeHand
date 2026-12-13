@@ -17,6 +17,10 @@ from freehand.runtime import auth
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 BUILTIN = {
+    "delegate": ("assign work to local Freehand agents",
+                 f"Use local Freehand agents for the requested work. Read "
+                 f"{Path(__file__).resolve().parent / 'skills' / 'agent-team' / 'SKILL.md'} for commands.\n\n"
+                 "$ARGUMENTS"),
     "init": ("write an AGENTS.md for this repository",
              "Look through this repository and write an AGENTS.md at its root for coding agents that work here: "
              "how to set it up, build, lint and run the tests (the exact commands), how the code is laid out, and "
@@ -76,6 +80,8 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
         return None
     if command["kind"] == "builtin":
         body = BUILTIN[name][1]
+        if name == "delegate":
+            body = f"Use `{session.own_command()} agents` for the commands below.\n" + body
     elif command["kind"] == "skill":
         body = f"Use the `{name}` skill: read {command['path']} first and follow it.\n\n$ARGUMENTS"
     else:

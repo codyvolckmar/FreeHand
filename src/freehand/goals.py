@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TextIO
 
-from freehand.session import _atomic_write_json
+from freehand.session import _atomic_write_json, own_command
 
 DEFAULT_BUDGET = 32
 STATES = {"active", "paused", "complete", "blocked", "budget-limited"}
@@ -31,6 +31,7 @@ class Goal:
     def prompt(self) -> str:
         return (
             f"Work toward this active goal:\n\n{self.objective}\n\n"
+            f"For requested delegation, use local workers via `{own_command()} agents --help`. "
             "Use the conversation and current workspace to decide what to do next. Check the actual evidence "
             "for every part of the objective before you conclude it is complete. If it is verified, end your "
             "reply with one line `GOAL COMPLETE: <specific evidence>`. If you need user input or cannot make "

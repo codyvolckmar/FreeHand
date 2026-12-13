@@ -41,8 +41,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, contextwindow, export, goalnotes, goals, hooks, inputs,
-                      meter, selfupdate, session, style, tui, usercommands)
+from freehand import (__version__, agents, brand, cli, connections, contextwindow, export, goalnotes, goals, hooks,
+                      inputs, meter, selfupdate, session, style, tui, usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import GOAL_CREATED, Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -62,6 +62,7 @@ COMMAND_GROUPS = [
     }),
     ("Session", {
         "/goal": "keep working toward an objective · /goal pause, resume, clear, or budget N",
+        "/agents": "show local workers, their session IDs, and their status",
         "/new": "start a new session in this directory",
         "/resume": "open an earlier session · /resume continue [ID] also starts working",
         "/rename": "give this session a title",
@@ -889,6 +890,9 @@ class Renderer:
             self.tool_start(data["name"], data["args"])
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]), ok=data.get("ok"))
+        elif kind == "agent_mail":
+            for message in data["messages"]:
+                self.notice(f"{message['sender']} · {message['kind']} · {tui.fit(message['text'], 180)}")
         elif kind == "compaction_start":
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
@@ -1291,7 +1295,7 @@ class Interactive:
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
 
     BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
-               "/mouse", "/goal", "/update"}
+               "/mouse", "/goal", "/update", "/agents"}
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -1363,6 +1367,7 @@ class Interactive:
         self.goal_notebook: goalnotes.Notebook | None = None
         self.dir = session_dir
         self.agent = Agent(session_dir)
+        agents.bind(self.agent, session_dir)
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
@@ -2909,6 +2914,17 @@ class Interactive:
             self.say(self.update(arg), "dim")
             if self.restart_launcher is not None:
                 return "quit"
+        elif cmd == "/agents":
+            try:
+                members = agents.Team(self.dir).members()
+            except (OSError, ValueError, KeyError, agents.sqlite3.Error) as exc:
+                self.say(f"Could not open the agent team. {exc}", "err")
+                return None
+            if not members:
+                self.say("Use /delegate followed by a task to start local agents.", "dim")
+            else:
+                for member in members:
+                    self.say(f"{member['name']} · {member['status']} · {member['session']}")
         elif cmd == "/mouse":
             on = (arg == "on") if arg in ("on", "off") else not tui.mouse_capture[0]
             tui.mouse_capture[0] = on
@@ -3764,6 +3780,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
+    agents.bind(agent, session_dir)
     agent.log_to_stderr = False
     workdir = Path(agent.cfg.get("workdir") or Path.cwd())
     hooks.attach(agent, session_dir, workdir)

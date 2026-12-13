@@ -57,8 +57,8 @@ authentication or asking for a replacement token.
 
 - What the model sees (`prompt.md`, the tool descriptions in `tool_specs`, the status line, harness notes, the
   first message's context block in `session.context_block`) is not changed as part of another task. Ask first.
-- Do not add a feature that decides something for the model: no plan mode, todo tool, sub-agent tool, automatic
-  compaction or approval prompt.
+- Keep decisions with the model. Avoid plan mode, todo tools, automatic compaction, and approval prompts.
+  Local delegation is opt-in through `/delegate` or `freehand agents`.
 - A change in behaviour comes with a test. Never call a real model API from a test.
 - The version lives in four places that must match: `__version__` in `src/freehand/__init__.py`, `VERSION` in
   `src/freehand/runtime/agent.py`, `version` in `desktop/package.json`, and `desktop/package-lock.json`.

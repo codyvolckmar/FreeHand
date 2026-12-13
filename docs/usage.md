@@ -116,6 +116,8 @@ sharing.
 | `/export` | save the session as a self-contained web page |
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/goal OBJECTIVE` | continue working toward an outcome in this terminal session |
+| `/delegate TASK` | ask Freehand to split work among local agents |
+| `/agents` | inspect the local team and find worker session IDs |
 | `/goal`, `/goal pause`, `/goal resume`, `/goal clear` | show, pause, resume, or remove the current goal |
 | `/goal budget N` | set the total number of automatic turns available to the goal |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
@@ -170,6 +172,17 @@ Freehand restores a short digest when the goal resumes or the transcript is shor
 a check at a given time or watch a local file for changes. Freehand checks at model-call boundaries and surfaces
 the reminder once per change or deadline. The model can save the note again to rearm it. File contents stay
 on disk until the model reads them. Ordinary turns have no notebook tool or automatic reminders.
+
+### Local agents
+
+Use `/delegate` in the terminal or run `freehand agents --help`. Each worker has a saved session and
+inherits its parent's workspace, model connection, and reasoning effort by default. With Ollama, workers
+use the same broker endpoint and can share a resident model while keeping independent context.
+
+Use `spawn` to start work, `send` for direct messages, `assign` to start a follow-up on an existing worker,
+and `wait` or `inbox` to collect updates. A worker can message its parent, the lead, or another teammate.
+Mail arrives on a regular model request, and results return to the agent that assigned the task. Workers
+continue while the lead restarts. Use `interrupt` to stop a task or `close` when a worker is finished.
 
 ## What the model is given
 

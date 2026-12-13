@@ -174,6 +174,23 @@ def test_bare_freehand_picks_and_remembers_a_model_from_ollama(tmp_path, monkeyp
         srv.close()
 
 
+def test_continue_opens_the_latest_session_for_work(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    previous = session.create(tmp_path, interactive=True)
+    (previous / "messages.json").write_text('[{"time": 1}]')
+    opened = []
+
+    def run(app):
+        opened.append((app.dir, app.continue_on_open))
+        return 0
+
+    monkeypatch.setattr(ui.Interactive, "run", run)
+    assert cli.main(["--resume", previous.name]) == 0
+    assert cli.main(["-c"]) == 0
+    assert opened == [(previous, False), (previous, True)]
+
+
 @pytest.mark.parametrize("failure,exit_code,hint", [("network", 2, "ollama serve"), ("empty", 2, "ollama pull"),
                                                   ("cancel", 0, "")])
 def test_ollama_setup_leaves_no_session_without_a_model(tmp_path, monkeypatch, capsys, failure, exit_code, hint):

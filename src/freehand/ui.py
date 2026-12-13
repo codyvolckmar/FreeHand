@@ -63,7 +63,7 @@ COMMAND_GROUPS = [
     ("Session", {
         "/goal": "keep working toward an objective · /goal pause, resume, clear, or budget N",
         "/new": "start a new session in this directory",
-        "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
+        "/resume": "open an earlier session · /resume continue [ID] also starts working",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
         "/quit": "leave (Ctrl-D also works)",
@@ -1295,7 +1295,7 @@ class Interactive:
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
-                 overrides: dict[str, Any] | None = None) -> None:
+                 overrides: dict[str, Any] | None = None, continue_on_open: bool = False) -> None:
         self.cwd = cwd
         # --model, --effort and the rest as given to this process: /new and /fork keep them, as the first one had
         self.overrides = dict(overrides or {})
@@ -1348,6 +1348,7 @@ class Interactive:
         self.goal_state: goals.Goal | None = None
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
+        self.continue_on_open = continue_on_open
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
         self.first = None if self.setup_due else first
         if first and self.setup_due:
@@ -1810,6 +1811,9 @@ class Interactive:
                     self.setup_due = False
                     self.login()
                     continue
+                if self.continue_on_open:
+                    self.continue_on_open = False
+                    self.resume_work()
                 prefill, self.prefill = self.prefill, ""
                 try:
                     self.prompt.commands = self.menu_commands()
@@ -2097,7 +2101,7 @@ class Interactive:
                 return
             if action == "pause" and not value and current.status == "active":
                 current = replace(current, status="paused", detail="Paused by the user.")
-            elif action == "resume" and not value and current.status in ("paused", "blocked", "budget-limited"):
+            elif action == "resume" and not value and current.status != "complete":
                 if current.turns >= current.budget:
                     self.say("Increase the turn budget with /goal budget N first.", "warn")
                     return
@@ -2116,6 +2120,28 @@ class Interactive:
             return
         self.say(f"Goal {goal.status} · {goal.turns}/{goal.budget} turns\n{goal.objective}"
                  + (f"\n{goal.detail}" if goal.detail else ""), "ok" if goal.status == "complete" else "dim")
+
+    def resume_work(self) -> None:
+        try:
+            goal = self.goal_file.load()
+        except (OSError, ValueError) as exc:
+            self.say(f"Could not open the session goal. {exc}", "err")
+            return
+        if goal and goal.status != "complete":
+            self.goal_command("resume")
+            return
+        if not self.agent.items:
+            self.say("There is no saved conversation to continue.", "dim")
+            return
+        problem = session.credentials_problem(self.agent.cfg)
+        if not problem and session.uses_ollama(self.agent.cfg) and not self.agent.cfg.get("model"):
+            problem = "Choose an Ollama model with /model."
+        if problem:
+            self.say(problem, "warn")
+            return
+        self.renderer.user("Continue session")
+        self.start_turn("Continue the work from the saved conversation. Check what already happened before repeating "
+                        "interrupted work. If the task is complete, report the result.")
 
     def schedule_goal(self) -> None:
         prompt = self.prompt
@@ -2845,7 +2871,11 @@ class Interactive:
             self.start_over()
             self.say(f"New session {self.dir.name}", "dim")
         elif cmd == "/resume":
-            self.resume()
+            action, _, wanted = arg.partition(" ")
+            if action in ("", "continue"):
+                self.resume(continue_work=action == "continue", wanted=wanted.strip())
+            else:
+                self.say("Usage: /resume or /resume continue [SESSION ID]", "dim")
         elif cmd == "/rename":
             if arg:
                 session.set_title(self.dir, arg)
@@ -3292,18 +3322,30 @@ class Interactive:
         self.say(f"Forked into {d.name}; the conversation goes on here. {before} is kept as it was: "
                  f"/resume or freehand --resume {before}.", "dim")
 
-    def resume(self) -> None:
+    def resume(self, *, continue_work: bool = False, wanted: str = "") -> None:
         """This folder's sessions to switch to; ctrl+a every folder's. ctrl+r renames the one marked, ctrl+d moves
         it to the trash (asked first)."""
+        if wanted:
+            directory = session.find(wanted)
+            if directory is None:
+                self.say(f"No single session matches {wanted!r}.", "warn")
+                return
+            self.open_resumed_session(session.info(directory), continue_work=continue_work)
+            return
         everywhere = False
         while True:
             found = [s for s in (session.all_sessions() if everywhere else session.for_cwd(self.cwd))
-                     if s["path"] != self.dir]
-            if not found and not everywhere and not [s for s in session.all_sessions() if s["path"] != self.dir]:
-                self.say("No earlier sessions.", "dim")
+                     if continue_work or s["path"] != self.dir]
+            if not found and not everywhere and not any(continue_work or s["path"] != self.dir
+                                                        for s in session.all_sessions()):
+                if continue_work:
+                    self.resume_work()
+                else:
+                    self.say("No earlier sessions.", "dim")
                 return
             keys = ("ctrl+a this folder" if everywhere else "ctrl+a every folder") + " · ctrl+r rename · ctrl+d delete"
-            pick = self.select("Resume a session" + (" · every folder" if everywhere else ""),
+            title = "Continue a session" if continue_work else "Resume a session"
+            pick = self.select(title + (" · every folder" if everywhere else ""),
                                session_rows(found, folders=everywhere),
                                subtitle="" if found else "None in this folder: ctrl+a shows every folder's.",
                                actions={"c-a": "all", "c-r": "rename", "c-d": "delete"}, keys=keys)
@@ -3318,6 +3360,9 @@ class Interactive:
                     if title:
                         session.set_title(found[at]["path"], title)
                 elif at is not None and what == "delete":
+                    if found[at]["path"] == self.dir:
+                        self.say("Switch sessions before deleting the current one.", "warn")
+                        continue
                     title = tui.fit(str(found[at].get("title") or found[at]["path"].name), 50)
                     trash = short_path(auth.home() / "trash")
                     sure = self.select(f"Delete “{title}”?", [("No, keep it", ""), (
@@ -3328,7 +3373,11 @@ class Interactive:
                         except (OSError, RuntimeError) as exc:
                             self.say(f"Not deleted: {exc}", "err")
                 continue
-            chosen = found[pick]
+            self.open_resumed_session(found[pick], continue_work=continue_work)
+            return
+
+    def open_resumed_session(self, chosen: dict[str, Any], *, continue_work: bool) -> None:
+        if chosen["path"] != self.dir:
             self.open(chosen["path"])
             self.forget_inputs()
             where = Path(str(chosen.get("cwd") or self.cwd))
@@ -3344,7 +3393,8 @@ class Interactive:
             if moved:
                 self.say(f"This session works in {short_path(where)}: commands and @ files are from there now.",
                          "dim")
-            return
+        if continue_work:
+            self.resume_work()
 
     def models(self) -> list[str]:
         """The models to pick from. A saved list is served as it is (Settings edits show at once, before the

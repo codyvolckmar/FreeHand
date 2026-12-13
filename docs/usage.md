@@ -100,6 +100,7 @@ sharing.
 | `/model`, `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers; `/model` also takes a name it does not list |
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
+| `/resume continue [SESSION ID]` | open the selected session and start a turn immediately |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
@@ -151,6 +152,10 @@ turn after a restart also pauses it so you can review the existing changes befor
 pauses the goal. `/goal resume` continues a paused or blocked goal. The default budget is 32 automatic goal turns.
 Use `/goal budget N` to raise the total and then resume if the budget was reached. Reopening an active goal in the
 terminal continues it when idle. A fork starts without an active goal.
+
+`/resume continue` and interactive `freehand -c` also resume an unfinished goal, including one paused after
+an interruption. They use the goal's saved objective, notebook, and remaining turn budget. With no unfinished
+goal, they start a continuation turn using the saved conversation.
 
 During an active goal turn, the model can use `note` to save findings, blockers, and commitments with short IDs
 and evidence. It can link notes through those IDs, list notes, or mark them resolved. Each goal's notes live in

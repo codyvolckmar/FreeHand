@@ -731,7 +731,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
                 ui.discard(d)
                 print(exc, file=sys.stderr)
                 return 2
-    app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
+    first = getattr(args, "first", None)
+    app = ui.Interactive(d, cwd, first=first, overrides=overrides, continue_on_open=resumed and args.cont and not first)
     if resumed:
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format

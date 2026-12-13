@@ -382,6 +382,28 @@ def test_images_are_counted_in_words():
 
 
 # ---- 6. /new and /resume --------------------------------------------------------------------------------------------
+def test_resume_continue_starts_a_turn_with_the_saved_conversation(tmp_path):
+    srv, drv = started(tmp_path, [[say("I found the unfinished check.")], [say("I completed the check.")]])
+    try:
+        previous = drv.app.dir
+        drv.turn("Find and finish the unfinished check.")
+        drv.send("/new\r")
+        said(drv, "New session")
+        back(drv)
+        drv.send("/resume continue\r")
+        asked(drv, "Continue a session")
+        drv.send("\r")
+        said(drv, "I completed the check.")
+        drv.wait_idle()
+        assert drv.app.dir == previous
+        assert len(srv.requests) == 2
+        assert "I found the unfinished check." in str(srv.requests[1]["input"])
+        assert "Continue the work from the saved conversation." in str(srv.requests[1]["input"])
+    finally:
+        drv.quit()
+        srv.close()
+
+
 def test_new_starts_on_a_clean_page_and_keeps_this_processes_model_and_effort(tmp_path):
     srv, drv = started(tmp_path, [[say("hi")]])
     try:

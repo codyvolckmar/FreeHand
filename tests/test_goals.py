@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from freehand import goalnotes, goals, session
@@ -205,6 +207,54 @@ def test_model_cannot_replace_an_unfinished_goal(tmp_path):
         assert goals.GoalFile(directory).load() == original
     finally:
         driver.quit()
+        model.close()
+
+
+@pytest.mark.parametrize("on_open", [False, True])
+def test_resume_continue_restarts_an_interrupted_goal_with_its_notes(tmp_path, on_open):
+    model = FakeResponses([[say("GOAL COMPLETE: The pending check is verified.")]])
+    session.save_setting("api_base", model.url)
+    previous = session.create(tmp_path, interactive=True)
+    goal = stored_goal(previous, "Verify the pending check.", turns=1, in_flight=True)
+    notebook = goalnotes.Notebook(previous, goal.id, tmp_path)
+    assert notebook.tool({"action": "save", "id": "pending-check", "kind": "commitment",
+                          "text": "Verify the result already written to disk."})[0]
+    current = previous if on_open else session.create(tmp_path, interactive=True)
+    driver = Driver(current, tmp_path, continue_on_open=on_open)
+    try:
+        if not on_open:
+            driver.send(f"/resume continue {previous.name}\r")
+        wait_until(lambda: "Goal complete" in driver.out, what="interrupted goal completion")
+        driver.wait_idle()
+        state = goals.GoalFile(previous).load()
+        assert driver.app.dir == previous
+        assert state.id == goal.id and state.status == "complete" and state.turns == 2
+        assert len(model.requests) == 1
+        request = model.requests[0]
+        assert "Verify the pending check." in str(request["input"])
+        assert "pending-check (commitment)" in str(request["input"])
+        assert [tool["name"] for tool in request["tools"]] == ["bash", "note"]
+    finally:
+        driver.quit()
+        model.close()
+
+
+def test_resume_continue_leaves_a_peer_owned_goal_alone(tmp_path):
+    model = FakeResponses([])
+    session.save_setting("api_base", model.url)
+    previous = session.create(tmp_path, interactive=True)
+    goal = stored_goal(previous, "Already running in another terminal.", in_flight=True)
+    peer = goals.GoalFile(previous)
+    assert peer.acquire()
+    driver = Driver(session.create(tmp_path, interactive=True), tmp_path)
+    try:
+        driver.send(f"/resume continue {previous.name}\r")
+        wait_until(lambda: "This goal is open in another terminal." in driver.out, what="peer goal lock")
+        assert not model.requests
+        assert peer.load() == goal
+    finally:
+        driver.quit()
+        peer.close()
         model.close()
 
 

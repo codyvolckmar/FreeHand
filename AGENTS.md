@@ -29,6 +29,10 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 
 ## npm releases
 
+Every delivery to this fork's `origin/main` includes a new `freehand-local` npm release. Build the tarball
+from the exact versioned commit, publish it, and verify the public `latest` tag and a clean install before
+pushing that commit to `main`. Keep the release commit local while npm publication or verification is blocked.
+
 Follow the [`freehand-local` npm release procedure](docs/releasing.md#freehand-local-npm-release). Run `npm whoami`
 and `npm publish` from the same temporary directory outside the checkout with explicit `--registry` and
 `--userconfig` flags. A project `.npmrc` takes precedence over the selected user config and caused a `401` with a

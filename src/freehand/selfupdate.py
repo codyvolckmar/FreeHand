@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from freehand import __version__
+from freehand import __version__, session
 from freehand.runtime import auth
 
 PACKAGE = "freehand-local"
@@ -66,10 +66,7 @@ def read_state() -> dict:
 
 def write_state(**values: object) -> None:
     data = {**read_state(), **values}
-    path = state_path()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data))
-    tmp.replace(path)
+    session._atomic_write_json(state_path(), data)
 
 
 def install_command(version: str) -> list[str]:
@@ -105,6 +102,35 @@ def update_now() -> tuple[int, str]:
     return 0, f"Installed {PACKAGE} {version} (this is {__version__}): the next launch runs it."
 
 
+def update_for_restart() -> tuple[Path | None, str]:
+    """Return a launcher only once the installed npm CLI reports a newer version."""
+    rc, message = update_now()
+    installed = read_state().get("installed")
+    if rc or not isinstance(installed, str) or not newer(installed):
+        return None, message
+    try:
+        prefix = subprocess.check_output(["npm", "prefix", "-g"], text=True, timeout=10).strip()
+        if not prefix or not Path(prefix).is_absolute():
+            raise ValueError("npm did not return its installation prefix")
+        launcher = Path(prefix) / "bin" / "freehand"
+        reported = subprocess.check_output([launcher, "--version"], text=True, timeout=90).strip()
+        name, _, version = reported.partition(" ")
+        if name != "freehand" or not newer(version) or newer(installed, version):
+            raise ValueError(f"the installed launcher reported {reported!r}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return None, f"{message} Could not verify the updated launcher for restart: {exc}"
+    return launcher, f"Updated {PACKAGE} to {version}. Restarting this session."
+
+
+def relaunch(launcher: Path, cwd: Path, args: list[str]) -> None:
+    previous = Path.cwd()
+    os.chdir(cwd)
+    try:
+        os.execv(launcher, [str(launcher), *args])
+    finally:
+        os.chdir(previous)
+
+
 def auto_update_on(settings: dict) -> bool:
     return settings.get("auto_update", True) is not False and os.environ.get("FREEHAND_NO_UPDATE_CHECK") != "1"
 
@@ -125,7 +151,7 @@ def check_in_background(settings: dict, tell: Callable[[str], None], now: float 
     if not newer(version):
         return
     if state.get("installed") == version:
-        tell(f"{PACKAGE} {version} is installed: restart Freehand to run it.")
+        tell(f"{PACKAGE} {version} is installed. /update restarts this session.")
         return
     if not auto_update_on(settings):
         tell(f"{PACKAGE} {version} is out (this is {__version__}): /update installs it.")
@@ -133,6 +159,6 @@ def check_in_background(settings: dict, tell: Callable[[str], None], now: float 
     ok, said = install(version)
     if ok:
         write_state(installed=version)
-        tell(f"Updated {PACKAGE} to {version}: the next launch runs it.")
+        tell(f"Updated {PACKAGE} to {version}. /update restarts this session.")
     else:
         tell(f"{PACKAGE} {version} is out, but installing it failed ({said}): /update tries again.")

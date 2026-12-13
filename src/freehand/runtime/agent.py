@@ -802,6 +802,7 @@ class Agent:
         self.goal_note_tool: Callable[[dict[str, Any]], tuple[bool, str]] | None = None
         self.goal_note_reminder: Callable[[bool], str | None] | None = None
         self._restore_goal_notes = False
+        self.checkpoint_for_update: Callable[[], bool] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -1705,22 +1706,25 @@ class Agent:
         self.journal("user", text=text, context_only=True)
         self.save_transcript()
 
-    def submit(self, text: str, images: list[dict[str, Any]] | None = None,
+    def submit(self, text: str | None, images: list[dict[str, Any]] | None = None,
                clear_cancel: bool = True) -> tuple[str, str]:
-        """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
-        text)."""
+        """Run a turn for a new message, or continue a saved update checkpoint when text is None."""
         with self._session_lock():
             if clear_cancel:
                 self.reset_cancel()
             self._check_cancel()
             self.sync()
+            checkpoint = self.meta.pop("update_checkpoint", None)
+            if text is None and (checkpoint is None or self.meta.get("status") != "update_checkpoint"):
+                return "error", "There is no saved update checkpoint to continue."
             self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
             self.flush_notes()
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-            self.journal("user", text=text, images=len(images or []))
+            if text is not None:
+                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self.journal("user", text=text, images=len(images or []))
             self.meta["status"] = "running"
             self.save_transcript()
-            status, summary = self.run_turn(interactive=True)
+            status, summary = self.run_turn(interactive=True, checkpoint=checkpoint if text is None else None)
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
@@ -1739,18 +1743,18 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
-    def run_turn(self, interactive: bool = False) -> tuple[str, str]:
+    def run_turn(self, interactive: bool = False, *, checkpoint: dict[str, int] | None = None) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         # Keep session-wide turn numbers while giving each run its own loop budget.
-        start_turn = self.meta["turn"]
+        origin = checkpoint or {"turn": self.meta["turn"], "bash_calls": self.meta["bash_calls"]}
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
         while True:
             m = self.meta
-            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
+            if m["turn"] - origin["turn"] >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
@@ -1930,6 +1934,9 @@ class Agent:
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
                 return ("replied" if interactive else "done"), reply
+            if interactive and self.checkpoint_for_update and self.checkpoint_for_update():
+                self.meta["update_checkpoint"] = origin
+                return "update_checkpoint", ""
 
 
 def main() -> int:

@@ -8,8 +8,9 @@ from http.server import BaseHTTPRequestHandler
 
 import pytest
 
-from fakes import send_json
-from freehand import __version__, cli, selfupdate
+from fakes import FakeResponses, call, say, send_json
+from freehand import __version__, cli, goals, selfupdate, session
+from repl_driver import Driver, wait_until
 from test_runtime import serve
 
 
@@ -49,7 +50,8 @@ def npm(tmp_path, monkeypatch):
     bin_dir.mkdir()
     log = tmp_path / "npm.log"
     script = bin_dir / "npm"
-    script.write_text(f'#!/bin/sh\necho "$@" >> {log}\n'
+    script.write_text(f'#!/bin/sh\nif [ "$1" = prefix ]; then printf "%s\\n" "{tmp_path}"; exit; fi\n'
+                      f'echo "$@" >> {log}\n'
                       'if [ -n "$FAKE_NPM_FAIL" ]; then echo "npm ERR! code EACCES" >&2; exit 243; fi\n'
                       'echo "changed 1 package"\n')
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
@@ -95,14 +97,14 @@ def test_freehand_update_command_uses_npm_for_npm_installs(registry, npm, capsys
 def test_background_check_installs_once_and_then_waits_a_day(registry, npm):
     told: list[str] = []
     selfupdate.check_in_background({}, told.append, now=1_000_000)
-    assert told == [f"Updated freehand-local to {registry['version']}: the next launch runs it."]
+    assert told == [f"Updated freehand-local to {registry['version']}. /update restarts this session."]
     assert npm.read_text().count("install") == 1
     # the next launch the same day: no request, nothing installed again, a reminder to restart
     told.clear()
     selfupdate.check_in_background({}, told.append, now=1_000_000 + 3600)
     assert registry["hits"] == 1
     assert npm.read_text().count("install") == 1
-    assert told == [f"freehand-local {registry['version']} is installed: restart Freehand to run it."]
+    assert told == [f"freehand-local {registry['version']} is installed. /update restarts this session."]
     # a day later it asks again
     selfupdate.check_in_background({}, told.append, now=1_000_000 + selfupdate.DAY_S + 1)
     assert registry["hits"] == 2
@@ -137,18 +139,16 @@ def test_the_state_file_lives_in_freehand_home(registry, npm):
     assert data["latest"] == registry["version"]
 
 
-def test_slash_update_installs_and_toggles_auto_update(tmp_path, registry, npm, monkeypatch):
-    from fakes import say
-    from freehand import session
-    from repl_driver import wait_until
+def test_slash_update_when_current_and_toggles_auto_update(tmp_path, registry, npm, monkeypatch):
     from test_tui_fixes import started
+    registry["version"] = __version__
     monkeypatch.setenv("FREEHAND_NO_UPDATE_CHECK", "1")            # only the explicit /update below
     srv, drv = started(tmp_path, [[say("hi")]])
     try:
         drv.turn("hello")
         drv.send("/update\r")
-        wait_until(lambda: "next launch runs it" in drv.out, what="the update")
-        assert f"freehand-local@{registry['version']}" in npm.read_text()
+        wait_until(lambda: "is the newest" in drv.out, what="the update")
+        assert not npm.exists()
         drv.send("/update off\r")
         wait_until(lambda: session.load_settings().get("auto_update") is False, what="auto update off")
         drv.send("/update on\r")
@@ -156,3 +156,83 @@ def test_slash_update_installs_and_toggles_auto_update(tmp_path, registry, npm, 
         drv.quit()
     finally:
         srv.close()
+
+
+def fake_launcher(npm, version):
+    launcher = npm.parent / "bin" / "freehand"
+    launcher.write_text(f"#!/bin/sh\nprintf 'freehand {version}\\n'\n")
+    launcher.chmod(0o755)
+    return launcher
+
+
+def test_slash_update_reopens_the_same_idle_session(tmp_path, registry, npm, monkeypatch):
+    monkeypatch.setenv("FREEHAND_NO_UPDATE_CHECK", "1")
+    launcher = fake_launcher(npm, registry["version"])
+    launches = []
+    monkeypatch.setattr(selfupdate, "relaunch", lambda *args: launches.append(args))
+    model = FakeResponses([[say("Previous reply.")]])
+    session.save_setting("api_base", model.url)
+    d = session.create(tmp_path, interactive=True)
+    drv = Driver(d, tmp_path)
+    try:
+        drv.turn("Keep this context.")
+        drv.send("/update\r")
+        wait_until(lambda: bool(launches), what="the updated launcher")
+        assert launches == [(launcher, tmp_path, ["--resume", d.name])]
+        assert len(model.requests) == 1 and drv.app.agent.meta["status"] == "idle"
+        assert f"freehand-local@{registry['version']}" in npm.read_text()
+    finally:
+        drv.quit()
+        model.close()
+
+
+@pytest.mark.parametrize("failure", ["", "install", "launcher"])
+def test_update_continues_a_goal_from_the_saved_tool_result(tmp_path, registry, npm, monkeypatch, failure):
+    monkeypatch.setenv("FREEHAND_NO_UPDATE_CHECK", "1")
+    if failure == "install":
+        monkeypatch.setenv("FAKE_NPM_FAIL", "1")
+    launcher = fake_launcher(npm, __version__ if failure == "launcher" else registry["version"])
+    launches = []
+    monkeypatch.setattr(selfupdate, "relaunch", lambda *args: launches.append(args))
+    model = FakeResponses([
+        [call("note", 1, action="save", id="evidence", kind="commitment", text="Verify the completed command."),
+         call("bash", 2, command="touch started; while [ ! -f release ]; do sleep .05; done; echo checked >> proof")],
+        [say("GOAL COMPLETE: The saved tool result verified the work.")],
+    ])
+    session.save_setting("api_base", model.url)
+    d = session.create(tmp_path, interactive=True)
+    drv = Driver(d, tmp_path)
+    try:
+        drv.send("/goal Verify the work.\r")
+        wait_until(lambda: (tmp_path / "started").exists(), what="the goal's tool")
+        drv.send("/update\r")
+        wait_until(lambda: "Update queued" in drv.out, what="the queued update")
+        assert not npm.exists() and not launches
+        (tmp_path / "release").touch()
+        if not failure:
+            wait_until(lambda: bool(launches), what="restart after the tool")
+            assert launches == [(launcher, tmp_path, ["--resume", d.name])]
+            assert drv.app.agent.meta["status"] == "update_checkpoint"
+            assert goals.GoalFile(d).load().in_flight
+            assert len(model.requests) == 1
+            drv.quit()
+            drv = None
+            drv = Driver(d, tmp_path)
+        wait_until(lambda: "Goal complete" in drv.out, what="continuation of the original goal turn")
+        drv.wait_idle()
+        assert len(model.requests) == 2
+        assert "checked" in str(model.requests[1]["input"])
+        if not failure:
+            assert "evidence (commitment)" in str(model.requests[1]["input"])
+        assert (tmp_path / "proof").read_text() == "checked\n"
+        goal = goals.GoalFile(d).load()
+        assert goal.status == "complete" and goal.turns == 1
+        assert "update_checkpoint" not in drv.app.agent.meta
+        if failure:
+            assert not launches
+            assert ("EACCES" if failure == "install" else "Could not verify the updated launcher") in drv.out
+    finally:
+        (tmp_path / "release").touch()
+        if drv is not None:
+            drv.quit()
+        model.close()

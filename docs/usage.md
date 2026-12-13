@@ -111,7 +111,8 @@ sharing.
 | `/vim` | vim keys in the input, or the usual ones again (`editor_mode` in config) |
 | `/computer` | let the model use this computer's screen, mouse and keyboard, or stop ([Computer use](#computer-use)) |
 | `/mouse` | leave selection and scrolling to the terminal, or take them back (`mouse` in config) |
-| `/update` | install the newest `freehand-local` from npm now; `/update off` / `on`: whether sessions install a newer one by themselves (`auto_update` in config) |
+| `/update` | install the newest `freehand-local` from npm and restart this session |
+| `/update off` / `on` | turn background installation off or on (`auto_update` in config) |
 | `/export` | save the session as a self-contained web page |
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/goal OBJECTIVE` | continue working toward an outcome in this terminal session |
@@ -156,6 +157,10 @@ terminal continues it when idle. A fork starts without an active goal.
 `/resume continue` and interactive `freehand -c` also resume an unfinished goal, including one paused after
 an interruption. They use the goal's saved objective, notebook, and remaining turn budget. With no unfinished
 goal, they start a continuation turn using the saved conversation.
+
+In an npm installation, `/update` reopens the same session after verifying the new launcher. An update
+requested during a turn waits for the current round to finish and saves any unfinished work for restart.
+An active goal keeps its objective, notebook, and turn count. An idle session reopens at its prompt.
 
 During an active goal turn, the model can use `note` to save findings, blockers, and commitments with short IDs
 and evidence. It can link notes through those IDs, list notes, or mark them resolved. Each goal's notes live in

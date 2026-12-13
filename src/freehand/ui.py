@@ -82,7 +82,7 @@ COMMAND_GROUPS = [
         "/vim": "vim keys in the input, or back to the usual ones",
         "/computer": "let the model use this computer's screen, mouse and keyboard, or stop (also for new sessions)",
         "/mouse": "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
-        "/update": "install the newest freehand-local from npm (/update off: stop installing updates by itself)",
+        "/update": "install the latest npm release and restart this session · /update on or off sets auto-install",
         "/help": "commands and keys",
     }),
 ]
@@ -1291,7 +1291,7 @@ class Interactive:
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
 
     BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
-               "/mouse", "/goal"}
+               "/mouse", "/goal", "/update"}
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -1323,6 +1323,8 @@ class Interactive:
         self.prompt: tui.InputArea | None = None
         self.worker: threading.Thread | None = None
         self.update_news: list[str] = []
+        self.update_pending = False
+        self.restart_launcher: Path | None = None
         self.busy = False
         self.stopping = False
         self.quit_requested = False
@@ -1366,6 +1368,7 @@ class Interactive:
         self.agent.observer = self.observe
         self.agent.prefill_listener = self.set_prefill_progress
         self.agent.goal_creator = self.create_goal
+        self.agent.checkpoint_for_update = self.checkpoint_for_update
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
@@ -1626,7 +1629,7 @@ class Interactive:
         area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd),
                              history=inputs.ProjectHistory(str(auth.home() / "history"), self.cwd), style=self.style,
                              needs_arg=NEEDS_ARG, input=self.pt_input, output=self.pt_output, log=self.log,
-                             vim=settings.get("editor_mode") == "vim", on_idle=self.schedule_goal)
+                             vim=settings.get("editor_mode") == "vim", on_idle=self.schedule_idle)
         kind = settings.get("context_bar")
         area.bar_kind = kind if kind in meter.KINDS else "wide"
         return area
@@ -1735,7 +1738,7 @@ class Interactive:
         threading.Thread(target=work, name="freehand-update", daemon=True).start()
 
     def update(self, arg: str = "") -> str:
-        """/update: install the newest release now; /update on|off: whether sessions install one by themselves."""
+        """Install at a continuation point, then use the normal terminal exit to restore the tty."""
         if arg in ("on", "off"):
             session.save_setting("auto_update", arg == "on")
             return ("Freehand installs a newer freehand-local by itself (checked once a day). /update off stops it."
@@ -1743,8 +1746,20 @@ class Interactive:
         if not selfupdate.from_npm():
             return (f"This Freehand {__version__} did not come from the {selfupdate.PACKAGE} npm package: run "
                     f"`{session.own_command()} update` in a shell to upgrade it with the tool that installed it.")
-        done, result = self.wait(f"Asking npm for the newest {selfupdate.PACKAGE}", selfupdate.update_now)
+        with self.queue_lock:
+            if self.busy:
+                self.update_pending = True
+                return "Update queued. Freehand will save its place after the current round."
+            self.update_pending = False
+        done, result = self.wait(f"Asking npm for the newest {selfupdate.PACKAGE}", selfupdate.update_for_restart)
+        if done:
+            self.restart_launcher = result[0]
         return result[1] if done else "Update stopped."
+
+    def checkpoint_for_update(self) -> bool:
+        with self.queue_lock:
+            return (self.update_pending and not self.stopping and not self.queued and not self.prefill
+                    and not (self.prompt and self.prompt.buffer.text))
 
     def run(self) -> int:
         from prompt_toolkit.patch_stdout import patch_stdout
@@ -1765,7 +1780,7 @@ class Interactive:
             with self.pt_input.raw_mode():
                 try:
                     self.terminal_theme.set_auto(self.theme_setting not in style.PALETTES)
-                    return self.loop(patch_stdout)
+                    status = self.loop(patch_stdout)
                 finally:
                     self.terminal_theme.close()
         finally:
@@ -1780,7 +1795,20 @@ class Interactive:
                 for line in self.log.lines[-SCROLLBACK_LINES:]:
                     sys.stdout.write(tui.MARKS.sub("", line.rsplit("\r", 1)[-1]) + "\x1b[0m\n")
                 sys.stdout.flush()
-                Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
+                if self.restart_launcher is None:
+                    Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
+        if self.restart_launcher is not None:
+            args = ["--resume", self.dir.name]
+            for key, flag in (("model", "--model"), ("reasoning_effort", "--effort")):
+                if key in self.overrides and self.agent.cfg.get(key):
+                    args.extend((flag, str(self.agent.cfg[key])))
+            try:
+                selfupdate.relaunch(self.restart_launcher, self.cwd, args)
+            except OSError as exc:
+                print(f"Could not restart Freehand: {exc}. Reopen it with freehand --resume {self.dir.name}.",
+                      file=sys.stderr)
+                return 1
+        return status
 
     def goodbye(self) -> str:
         """The line left in the terminal: what the session used, and how to come back to it."""
@@ -1811,7 +1839,14 @@ class Interactive:
                     self.setup_due = False
                     self.login()
                     continue
-                if self.continue_on_open:
+                if self.update_pending and not self.busy and not self.prefill:
+                    self.say(self.update(), "dim")
+                    if self.restart_launcher is not None:
+                        break
+                if not self.busy and not self.update_pending and self.agent.meta.get("status") == "update_checkpoint":
+                    self.continue_on_open = False
+                    self.continue_checkpoint()
+                elif self.continue_on_open:
                     self.continue_on_open = False
                     self.resume_work()
                 prefill, self.prefill = self.prefill, ""
@@ -1848,7 +1883,7 @@ class Interactive:
                     self.worker.join(30)
             self.wait_stage(cut=True)
             self.release()
-        if self.log is None:
+        if self.log is None and self.restart_launcher is None:
             self.renderer.notice("Session saved · freehand -c resumes it here")
         return 0
 
@@ -1942,6 +1977,14 @@ class Interactive:
         self.renderer.user(stripped, labels)
         for note in problems:
             self.renderer.info(Text(note, style="warn"))
+        if self.agent.meta.get("status") == "update_checkpoint":
+            for _, data in images:
+                export.store_image(self.dir, data)
+            self.queued.append(text)
+            self.sent_as[text] = model_text
+            self.agent.queue_message(model_text, [part for _, data in images if (part := image_part(data))])
+            self.continue_checkpoint()
+            return None
         self.start_turn(model_text, images)
         return None
 
@@ -1997,10 +2040,11 @@ class Interactive:
 
     def load_goal(self) -> None:
         try:
-            self.goal_state = self.goal_file.load()
-            if self.goal_state and self.goal_state.status == "active" and self.goal_file.acquire():
+            goal = self.goal_state = self.goal_file.load()
+            restarting = self.agent.meta.get("status") == "update_checkpoint"
+            if goal and (goal.status == "active" or (restarting and goal.in_flight)) and self.goal_file.acquire():
                 self.goal_state = self.goal_file.load()
-                if (goal := self.goal_state) and goal.in_flight:
+                if (goal := self.goal_state) and goal.in_flight and not restarting:
                     self.change_goal(goal.finish("", used_tools=False, succeeded=False))
         except (OSError, ValueError) as exc:
             self.goal_state = None
@@ -2122,6 +2166,9 @@ class Interactive:
                  + (f"\n{goal.detail}" if goal.detail else ""), "ok" if goal.status == "complete" else "dim")
 
     def resume_work(self) -> None:
+        if self.agent.meta.get("status") == "update_checkpoint":
+            self.continue_checkpoint()
+            return
         try:
             goal = self.goal_file.load()
         except (OSError, ValueError) as exc:
@@ -2143,11 +2190,30 @@ class Interactive:
         self.start_turn("Continue the work from the saved conversation. Check what already happened before repeating "
                         "interrupted work. If the task is complete, report the result.")
 
-    def schedule_goal(self) -> None:
+    def continue_checkpoint(self) -> None:
+        goal = self.goal_state if self.goal_state and self.goal_state.in_flight else None
+        if goal and self.goal_file.lock is None:
+            self.say("This goal is open in another terminal.", "warn")
+            return
+        self.renderer.user("Continuing saved turn")
+        self.start_turn(None, goal=goal)
+
+    def schedule_idle(self) -> None:
         prompt = self.prompt
-        if self.goal_state and self.goal_state.status == "active" and prompt and prompt.app.loop is not None:
+        goal_active = self.goal_state and self.goal_state.status == "active"
+        if (self.update_pending or goal_active) and prompt and prompt.app.loop is not None:
             with contextlib.suppress(RuntimeError):
-                prompt.app.loop.call_soon_threadsafe(self.continue_goal)
+                prompt.app.loop.call_soon_threadsafe(self.on_idle)
+
+    def on_idle(self) -> None:
+        with self.queue_lock:
+            if not self.update_pending:
+                self.continue_goal()
+                return
+            prompt = self.prompt
+            if (not self.busy and not self.asking and not self.prefill and prompt and prompt.app.is_running
+                    and not prompt.app.is_done and not prompt.buffer.text and not prompt.finding):
+                prompt.app.exit(result="")
 
     def continue_goal(self) -> None:
         """Called on the input loop after a turn, when opening the input, or when a draft is cleared."""
@@ -2181,7 +2247,7 @@ class Interactive:
             if self.change_goal(finished) and finished.status != "active" and goal.status == "active":
                 self.show_goal(finished)
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None,
+    def start_turn(self, text: str | None, images: list[tuple[str, bytes]] | None = None,
                    *, goal: goals.Goal | None = None) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
@@ -2194,7 +2260,7 @@ class Interactive:
                 message: str | None = text
                 attached = images or []
                 goal_turn = goal
-                while message:
+                while True:
                     ok = self.send(message, attached, goal=goal_turn) if goal_turn else self.send(message, attached)
                     goal_turn = None
                     if not ok:
@@ -2205,18 +2271,19 @@ class Interactive:
                         if leftovers:
                             self.queued.clear()
                     message = "\n\n".join(leftovers) if leftovers else None
-                    if message:
-                        self.renderer.user(message)
+                    if not message:
+                        break
+                    self.renderer.user(message)
             finally:
                 with self.queue_lock:
-                    if goal:
+                    if goal and self.agent.meta.get("status") != "update_checkpoint":
                         self.finish_goal(goal, "", used_tools=False, succeeded=False)
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
                 self.refresh()
-                self.schedule_goal()
+                self.schedule_idle()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
         self.worker.start()
@@ -2283,27 +2350,32 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None,
+    def send(self, text: str | None, images: list[tuple[str, bytes]] | None = None,
              *, goal: goals.Goal | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         bash_calls = self.agent.meta["bash_calls"]
-        asked, at, sent = text, len(self.agent.items), time.time()
+        if text is None:
+            bash_calls = self.agent.meta.get("update_checkpoint", {}).get("bash_calls", bash_calls)
+            ready = threading.Event()
+            ready.set()
+        else:
+            asked, at, sent = text, len(self.agent.items), time.time()
 
-        def record(commit: str | None) -> None:
-            with self.snap_lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                            lock=self.snap_lock)
-        self._last_snap = ready
+            def record(commit: str | None) -> None:
+                with self.snap_lock:
+                    self.save_messages(self.messages()
+                                       + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+            # Commands wait for the undo snapshot; the first model request can run while it is taken.
+            ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
+                                                lock=self.snap_lock)
+            self._last_snap = ready
         self.agent.tools_gate = ready
         parts = []
         for _, data in images or []:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if self.fresh and text is not None:
             text = session.context_block(self.cwd, project=self.trusted()) + text
             self.fresh = False
         t0 = time.time()
@@ -2347,6 +2419,10 @@ class Interactive:
             self.agent.goal_note_reminder = None
         ready.wait()
         self.agent.tools_gate = None
+        if status == "update_checkpoint":
+            self.wait_stage()
+            self.renderer.close_turn(Text("Saved at the end of the round", style="dim"))
+            return False
         self.finish_snapshot()
         if self.snaps.disabled and not self.snap_warned:
             self.renderer.notice(self.snaps.disabled, "warn")
@@ -2831,6 +2907,8 @@ class Interactive:
             self.say(self.toggle_computer(arg), "dim")
         elif cmd == "/update":
             self.say(self.update(arg), "dim")
+            if self.restart_launcher is not None:
+                return "quit"
         elif cmd == "/mouse":
             on = (arg == "on") if arg in ("on", "off") else not tui.mouse_capture[0]
             tui.mouse_capture[0] = on

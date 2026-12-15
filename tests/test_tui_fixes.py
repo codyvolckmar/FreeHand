@@ -22,8 +22,9 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 from rich.text import Text
 
+from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
-from freehand import inputs, session, style, tui, ui
+from freehand import hooks, inputs, session, style, tui, ui
 from freehand.runtime import agent as runtime
 from repl_driver import Driver, wait_until
 
@@ -697,6 +698,38 @@ def test_the_headless_summary_is_one_line_the_terminal_wraps(tmp_path):
         srv.close()
     last = [line for line in buf.getvalue().splitlines() if "session " in line]
     assert last and last[-1].endswith(str(d)) and not last[-1].rstrip().endswith("·")
+
+
+def test_headless_turn_notifies_a_configured_workflow_observer(tmp_path, monkeypatch):
+    observed = []
+    monkeypatch.setattr(hooks, "run_event", lambda event, payload, **kwargs: observed.append((event, payload)))
+    server = FakeChat([{"content": "The task completed."}, {"content": "The other task completed."}])
+    try:
+        endpoint = server.url + "/v1"
+        session.save_setting("api_base", endpoint)
+        session.save_setting("provider", "openai-chat")
+        session.save_setting("neural_commit_workflows", {str(tmp_path): {"scope": "lab/routes", "api_base": endpoint}})
+        directory = session.create(tmp_path, interactive=False)
+        rc, _ = ui.run_headless(directory, console=Console(file=io.StringIO()), message="do the task")
+        other = tmp_path / "other"
+        other.mkdir()
+        unrelated = session.create(other, interactive=False)
+        other_rc, _ = ui.run_headless(unrelated, console=Console(file=io.StringIO()), message="do the other task")
+    finally:
+        server.close()
+    assert rc == other_rc == 0
+    turns = [payload for event, payload in observed if event == "post_turn"]
+    assert len(turns) == 2
+    assert turns[0]["session"] == directory.name
+    assert turns[0]["cwd"] == str(tmp_path)
+    assert turns[0]["status"] == "replied"
+    assert turns[0]["turn"] > 0
+    assert turns[0]["workflow_scope"] == "lab/routes"
+    assert set(turns[0]) == {"session", "cwd", "status", "elapsed_s", "turn", "workflow_scope"}
+    assert "workflow_scope" not in turns[1]
+    assert server.headers[0]["x-freehand-workflow-scope"] == "lab/routes"
+    assert "x-freehand-workflow-scope" not in server.headers[1]
+    assert all("lab/routes" not in json.dumps(body) for body in server.requests)
 
 
 def test_a_backslash_before_the_cursor_starts_a_new_line(tmp_path):

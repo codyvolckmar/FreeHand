@@ -955,9 +955,15 @@ class Chat:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
+        api_base = str(agent.cfg["api_base"])
+        if "openrouter.ai" in (urllib.parse.urlparse(api_base).hostname or "").lower():
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
-        url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
+        workflow_scope = getattr(agent, "workflow_scope", None)
+        if workflow_scope is not None:
+            scope = workflow_scope(api_base)
+            if scope:
+                headers["X-FreeHand-Workflow-Scope"] = scope
+        url = api_base.rstrip("/") + "/chat/completions"
         body = self.body(agent)
         prefill = getattr(agent, "prefill_listener", None)
         automatic_progress = (prefill and body.get("stream") and "return_progress" not in body

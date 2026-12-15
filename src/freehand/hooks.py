@@ -15,10 +15,12 @@ Freehand waits for the hook command itself; processes it starts in the backgroun
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from freehand import session
 
@@ -97,6 +99,36 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
     return None
 
 
+def workflow_scope(cwd: Path, api_base: str) -> str | None:
+    """Resolve a user-registered workflow for the exact project and local provider."""
+    workflows = session.load_settings().get("neural_commit_workflows")
+    if not isinstance(workflows, dict):
+        return None
+    registered = workflows.get(str(cwd.resolve()))
+    if not isinstance(registered, dict):
+        return None
+    scope, endpoint = registered.get("scope"), registered.get("api_base")
+    if not isinstance(endpoint, str) or endpoint.rstrip("/") != api_base.rstrip("/"):
+        return None
+    try:
+        url = urlsplit(endpoint)
+    except ValueError:
+        return None
+    if (url.scheme != "http" or url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or url.username is not None or url.query or url.fragment):
+        return None
+    return scope if isinstance(scope, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,239}", scope) else None
+
+
+def post_turn(session_dir: Path, cwd: Path, status: str, elapsed: float, turn: int, api_base: str) -> None:
+    """Signal a completed turn to a user-configured observer without sending task text."""
+    payload = {"session": session_dir.name, "cwd": str(cwd), "status": status,
+               "elapsed_s": round(elapsed, 1), "turn": turn}
+    if scope := workflow_scope(cwd, api_base):
+        payload["workflow_scope"] = scope
+    run_event("post_turn", payload, cwd=cwd)
+
+
 def attach(agent: Any, session_dir: Path, cwd: Path) -> None:
     """Wire user hooks onto *agent* without making runtime/ depend on hooks.py."""
     sid = session_dir.name
@@ -110,4 +142,5 @@ def attach(agent: Any, session_dir: Path, cwd: Path) -> None:
 
     agent.pre_bash_hook = pre_bash
     agent.post_bash_hook = post_bash
+    agent.workflow_scope = lambda api_base: workflow_scope(cwd, api_base)
     run_event("on_session_start", {"session": sid, "cwd": str(cwd)}, cwd=cwd, blocking=False)

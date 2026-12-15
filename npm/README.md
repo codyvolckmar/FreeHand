@@ -24,3 +24,7 @@ The package bundles the [Neural Commits adapter](https://github.com/robit-man/ne
 Start Freehand normally and use `/memory` or `freehand memory status` to see the local catalog.
 `freehand memory read lab/voltage` reads an approved claim by scope, and
 `freehand memory propose -` stages claim JSON for independent review through `/memory approve`.
+
+Registered local workflow providers receive a project scope on inference requests. Both terminal and headless
+sessions emit the scope with their turn-completion hook so a workflow verifier can check the result.
+[Workflow registration](https://github.com/robit-man/FreeHand/blob/main/docs/config.md#commands-trust-and-hooks)

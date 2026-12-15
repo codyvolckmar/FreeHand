@@ -2437,8 +2437,8 @@ class Interactive:
         self.renderer.settle()
         self.renderer.close_line()
         elapsed = time.time() - t0
-        hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
-                                      "elapsed_s": round(elapsed, 1)}, cwd=self.cwd, blocking=False)
+        hooks.post_turn(self.dir, self.cwd, status, elapsed, int(self.agent.meta.get("turn", 0)),
+                        str(self.agent.cfg.get("api_base") or ""))
         if status == "context_full":
             self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
                                           "you can cut it down (the model's own edits work the same way), /new starts a "
@@ -3793,6 +3793,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     agent = Agent(session_dir)
     agents.bind(agent, session_dir)
     agent.log_to_stderr = False
+    agent.load_config()
     workdir = Path(agent.cfg.get("workdir") or Path.cwd())
     hooks.attach(agent, session_dir, workdir)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
@@ -3802,6 +3803,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if json_out is not None:
         renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                        "version": __version__, "resumed": message is not None})
+    turn_started = time.monotonic()
     try:
         if message is None:
             rc = agent.run()
@@ -3832,6 +3834,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     renderer.settle()
     renderer.close_line()
     meta = agent.meta
+    hooks.post_turn(session_dir, workdir, status, time.monotonic() - turn_started, int(meta.get("turn", 0)),
+                    str(agent.cfg.get("api_base") or ""))
     if json_out is not None:
         renderer.emit({"type": "result", "status": status, "summary": summary,
                        "session": str(session_dir), "model": agent.cfg.get("model"),

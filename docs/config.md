@@ -355,6 +355,22 @@ Freehand waits for a hook's own command; processes the hook starts in the backgr
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
 hidden temporary file until it exits.
 
+Both terminal and headless sessions emit `post_turn` with the session, working directory, status, elapsed seconds
+and turn counter. For a verified workflow, register the exact project and its local activation-aware provider in
+your user settings.
+
+```json
+{
+  "neural_commit_workflows": {
+    "/path/to/project": {"scope": "lab/routes", "api_base": "http://127.0.0.1:8766/v1"}
+  }
+}
+```
+
+When the active provider matches that endpoint, Freehand sends the scope in `X-FreeHand-Workflow-Scope` and adds
+it to the `post_turn` event. An observer can use the event to locate the submitted work and run the workflow's
+independent verifier. A completed turn is a signal to check results. The workflow verifier establishes success.
+
 See [Trust and permissions](usage.md#trust-and-permissions).
 
 ### Interface

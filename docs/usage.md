@@ -517,3 +517,18 @@ new defaults. A running turn finishes before the setting changes. Turning it off
 for future requests; existing summaries remain. While it is off, a last-resort fallback still summarizes once
 if the context would no longer fit the model's window. See [configuration](config.md#optional-context-compaction) for
 JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.
+
+## Local Neural Commits companion
+
+Install and start the [Neural Commits Bridge](https://github.com/robit-man/neural-commits-bridge) separately.
+The optional Freehand client reads the private connection file created by `neural-commits-bridge init`.
+Set `FREEHAND_MEMORY_CONNECTION` to its path when using a custom state directory.
+
+```sh
+freehand memory status
+freehand memory read lab/voltage --field value
+freehand memory propose proposal.json
+```
+
+The scope ID is explicit. Read returns the selected fields and their active revision.
+Proposals become eligible for use after independent approval in the companion.

@@ -1556,6 +1556,8 @@ def main(argv: list[str] | None = None) -> int:
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
     sub.add_parser("computer", help="screenshots, mouse and keyboard, run from bash: `freehand computer --help`")
+    from freehand import memory
+    memory.configure(sub.add_parser("memory", help="explicit claim reads and proposals through Neural Commits"))
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
@@ -1596,6 +1598,8 @@ def main(argv: list[str] | None = None) -> int:
     args.first = first
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
+    if args.command == "memory":
+        return memory.run(args)
     from freehand import session
     try:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.

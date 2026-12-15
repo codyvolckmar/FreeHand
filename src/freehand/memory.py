@@ -1,10 +1,11 @@
-"""Opt-in client for the local Neural Commits companion."""
+"""Explicit local memory operations and compatibility with a loopback companion."""
 
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
@@ -71,11 +72,12 @@ def call(config_path, endpoint, payload=None):
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--connection", type=Path, default=Path(os.environ.get(
-        "FREEHAND_MEMORY_CONNECTION", str(Path.home() / ".local/state/neural-commits-bridge/client.json"))),
-        help="private connection file written by neural-commits-bridge init")
+    parser.add_argument("--connection", type=Path, default=os.environ.get("FREEHAND_MEMORY_CONNECTION"),
+                        help="use an existing loopback companion connection")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("status", help="check the local companion and selected model")
+    commands.add_parser("status", help="check the local memory adapter and its model binding")
+    init = commands.add_parser("init", help="bind built-in memory to an installed local Ollama model")
+    init.add_argument("--model", help="defaults to the current local model")
     read = commands.add_parser("read", help="read a published claim by its exact scope ID")
     read.add_argument("scope", help="explicit scope ID")
     read.add_argument("--field", action="append", choices=FIELDS,
@@ -85,35 +87,57 @@ def configure(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(func=run)
 
 
+def proposal(path):
+    if path == "-":
+        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+    else:
+        with Path(path).expanduser().open("rb") as stream:
+            raw = stream.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        raise MemoryError("The proposal is too large.")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise MemoryError("The proposal must be a JSON object.")
+    return payload
+
+
+def read_request(scope, fields):
+    if not SCOPE.fullmatch(scope):
+        raise MemoryError("An exact scope ID is required.")
+    if not fields or set(fields) - set(FIELDS) or len(set(fields)) != len(fields):
+        raise MemoryError("Select value and/or status once each.")
+    return {"scope": scope, "fields": fields}
+
+
+def check_read(result, scope, fields):
+    answer = result.get("result")
+    if (result.get("scope") != scope or not isinstance(answer, dict)
+            or set(answer) != set(fields) or not all(isinstance(value, str) for value in answer.values())):
+        raise MemoryError("The memory response did not match the selected scope and fields.")
+    return result
+
+
 def run(args: argparse.Namespace) -> int:
+    if args.connection is None:
+        from freehand.memory_native import access
+    else:
+        def access(endpoint, payload=None):
+            return call(args.connection, endpoint, payload)
+
     try:
         if args.command == "status":
-            result = call(args.connection, "/health")
+            result = access("/health")
             if result.get("protocol") != PROTOCOL:
                 raise MemoryError("The local service returned a different protocol.")
+        elif args.command == "init":
+            if args.connection is not None:
+                raise MemoryError("Use the companion's init command with a separate connection.")
+            result = access("/init", {"model": args.model})
         elif args.command == "read":
-            if not SCOPE.fullmatch(args.scope):
-                raise MemoryError("An exact scope ID is required.")
             fields = args.field or list(FIELDS)
-            if len(set(fields)) != len(fields):
-                raise MemoryError("Each field can be selected once.")
-            result = call(args.connection, "/v1/claims/read", {"scope": args.scope, "fields": fields})
-            answer = result.get("result")
-            if (result.get("scope") != args.scope or not isinstance(answer, dict)
-                    or set(answer) != set(fields) or not all(isinstance(value, str) for value in answer.values())):
-                raise MemoryError("The companion response did not match the selected scope and fields.")
+            result = check_read(access("/v1/claims/read", read_request(args.scope, fields)), args.scope, fields)
         else:
-            if args.file == "-":
-                raw = sys.stdin.buffer.read(MAX_INPUT + 1)
-            else:
-                with Path(args.file).open("rb") as stream:
-                    raw = stream.read(MAX_INPUT + 1)
-            if len(raw) > MAX_INPUT:
-                raise MemoryError("The proposal is too large.")
-            payload = json.loads(raw)
-            if not isinstance(payload, dict):
-                raise MemoryError("The proposal must be a JSON object.")
-            result = call(args.connection, "/v1/claims/propose", payload)
+            result = access("/v1/claims/propose", proposal(args.file))
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except MemoryError as error:
@@ -121,3 +145,27 @@ def run(args: argparse.Namespace) -> int:
     except (OSError, ValueError):
         print("Could not read the proposal file as JSON.", file=sys.stderr)
     return 1
+
+
+def terminal(command, config):
+    from freehand.memory_native import access
+
+    try:
+        action, *parts = shlex.split(command) or ["status"]
+        if action in ("init", "status") and not parts:
+            return access("/init" if action == "init" else "/health", config=config)
+        if action == "read" and parts:
+            scope, *fields = parts
+            fields = fields or list(FIELDS)
+            result = access("/v1/claims/read", read_request(scope, fields), config=config)
+            return check_read(result, scope, fields)
+        if action == "propose" and len(parts) == 1 and parts[0] != "-":
+            return access("/v1/claims/propose", proposal(parts[0]), config=config)
+        if action == "approve" and len(parts) == 2:
+            return access("/approve", dict(candidate=parts[0], receipt=parts[1]), config=config)
+        if action == "rollback" and len(parts) == 3:
+            return access("/rollback", dict(scope=parts[0], target=parts[1], epoch=int(parts[2])), config=config)
+    except (ValueError, OSError) as error:
+        raise MemoryError("Could not read the operation arguments or file.") from error
+    raise MemoryError("Use /memory status, init, read SCOPE [value status], propose FILE, approve ID RECEIPT, "
+                      "or rollback SCOPE ID EPOCH.")

@@ -78,6 +78,7 @@ COMMAND_GROUPS = [
         "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "list MCP tools or register an endpoint",
+        "/memory": "read or review local memory revisions",
         "/skills": "the skills a new session here is told about",
         "/theme": "dark or light colours, or auto (the terminal's)",
         "/vim": "vim keys in the input, or back to the usual ones",
@@ -2998,6 +2999,16 @@ class Interactive:
             self.logout()
         elif cmd == "/mcp":
             self.mcp(arg)
+        elif cmd == "/memory":
+            from freehand import memory
+
+            try:
+                done, result = self.wait("Local memory", lambda: memory.terminal(arg, self.agent.cfg))
+            except memory.MemoryError as exc:
+                self.say(str(exc), "err")
+            else:
+                if done:
+                    self.renderer.info(Text(json.dumps(result, ensure_ascii=False, indent=2)))
         elif cmd == "/diff":
             self.diff(arg)
         elif cmd == "/copy":

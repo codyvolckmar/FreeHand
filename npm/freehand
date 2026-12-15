@@ -17,10 +17,17 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 127
 fi
 
-for wheel in "$package_dir"/*.whl; do
+for wheel in "$package_dir"/freehand_ai-*.whl; do
     if [ -f "$wheel" ]; then
-        # Use the bundled build even if another Freehand was installed with uv.
-        FREEHAND_NPM_INSTALL=1 exec uv tool run --isolated --python 3.12 --from "$wheel" freehand "$@"
+        for adapter in "$package_dir"/neural_commits_bridge-*.whl; do
+            if [ -f "$adapter" ]; then
+                # Resolve the two pinned wheels together on the first launch.
+                FREEHAND_NPM_INSTALL=1 exec uv tool run --isolated --python 3.12 \
+                    --from "$wheel" --with "$adapter" freehand "$@"
+            fi
+        done
+        echo 'The bundled memory adapter is missing. Reinstall freehand-local.' >&2
+        exit 1
     fi
 done
 echo 'The Freehand wheel is missing. Reinstall freehand-local.' >&2

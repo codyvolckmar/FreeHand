@@ -111,6 +111,9 @@ tarball path also leaves the working directory's config in effect. Run the ident
 temporary directory outside the checkout.
 [npm configuration files](https://docs.npmjs.com/cli/v11/configuring-npm/npmrc/)
 
+The tarball bundles the Neural Commits wheel from the tag and commit pinned in `scripts/build-npm.py`.
+In the clean-install check, run `freehand memory status` to confirm the in-process adapter loads.
+
 From the root of the verified checkout, set the release version and expected npm account below. Supply the token as
 the exported `FREEHAND_NPM_PUBLISH_TOKEN` environment variable through your credential mechanism. The temporary
 user config contains only the variable reference. Keep the token out of command arguments, shell history, and logs.

@@ -20,9 +20,7 @@ installed Playwright for browser control and site search. Add a keyed MCP endpoi
 with `/mcp add {"name":"docs","url":"https://docs.example/mcp","key":"your-key"}`.
 [Browser and MCP setup](https://github.com/robit-man/FreeHand/blob/main/docs/usage.md#mcp-servers)
 
-For an optional local [Neural Commits companion](https://github.com/robit-man/neural-commits-bridge),
-`freehand memory status` checks the connection and
-`freehand memory read lab/voltage` reads an explicitly selected claim.
-`freehand memory propose -` stages claim JSON from stdin for review in the companion.
-Set `FREEHAND_MEMORY_CONNECTION` to the private `client.json` from the companion's `init` command
-when using a custom state directory.
+The package bundles the [Neural Commits adapter](https://github.com/robit-man/neural-commits-bridge).
+Start Freehand normally and use `/memory` or `freehand memory status` to see the local catalog.
+`freehand memory read lab/voltage` reads an approved claim by scope, and
+`freehand memory propose -` stages claim JSON for independent review through `/memory approve`.

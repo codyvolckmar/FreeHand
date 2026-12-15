@@ -20,7 +20,8 @@ def test_memory_read_dispatches_explicit_scope_before_session_settings(tmp_path,
     assert json.loads(capsys.readouterr().out) == answer
 
 
-def test_memory_propose_from_stdin_and_mismatched_response(monkeypatch, capsys):
+def test_memory_propose_from_stdin_and_mismatched_response(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FREEHAND_MEMORY_CONNECTION", str(tmp_path / "connection.json"))
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b'{"scope":"lab/voltage"}')))
     with patch.object(memory, "call", return_value={"candidate": "pending"}) as call:
         assert cli.main(["memory", "propose", "-"]) == 0
@@ -41,3 +42,37 @@ def test_memory_rejects_forwarding_credentials_to_nonlocal_host(tmp_path):
         with pytest.raises(memory.MemoryError, match="loopback"):
             memory.call(config, "/health")
     opener.assert_not_called()
+
+
+def test_bundled_memory_uses_local_store_with_no_daemon(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("neural_commits_bridge")
+    from neural_commits_bridge.backend import OllamaBackend
+
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FREEHAND_MEMORY_CONNECTION", raising=False)
+    from freehand import session
+
+    config = {"provider": "openai-chat", "api_base": "http://localhost:11434/v1", "model": "lab:q4"}
+    monkeypatch.setattr(session, "read_settings", lambda: config)
+    monkeypatch.setattr(OllamaBackend, "model_digest", lambda self: "sha256:" + "a" * 64)
+    monkeypatch.setattr(OllamaBackend, "read", lambda self, record, fields: {key: record[key] for key in fields})
+    monkeypatch.setattr(memory, "call", lambda *args: pytest.fail("native memory contacted a companion daemon"))
+
+    assert cli.main(["memory", "status"]) == 0
+    assert not json.loads(capsys.readouterr().out)["initialized"]
+    proposal = tmp_path / "claim.json"
+    proposal.write_text(json.dumps(dict(scope="lab/voltage", value="37 volts", status="reported",
+                                        evidence_digest="sha256:" + "b" * 64, source="synthetic fixture")))
+    assert cli.main(["memory", "propose", str(proposal)]) == 0
+    candidate = json.loads(capsys.readouterr().out)["candidate"]
+    assert cli.main(["memory", "read", "lab/voltage"]) == 1
+    assert "no active revision" in capsys.readouterr().err
+    with pytest.raises(memory.MemoryError, match="receipt"):
+        other = tmp_path / "other.json"
+        other.write_text(proposal.read_text().replace("37 volts", "39 volts"))
+        memory.terminal(f"approve {candidate} {other}", config)
+    memory.terminal(f"approve {candidate} {proposal}", config)
+    assert cli.main(["memory", "read", "lab/voltage", "--field", "status"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["result"] == {"status": "reported"}
+    assert result["revision"] == candidate

@@ -518,11 +518,13 @@ for future requests; existing summaries remain. While it is off, a last-resort f
 if the context would no longer fit the model's window. See [configuration](config.md#optional-context-compaction) for
 JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.
 
-## Local Neural Commits companion
+## Local Neural Commits memory
 
-Install and start the [Neural Commits Bridge](https://github.com/robit-man/neural-commits-bridge) separately.
-The optional Freehand client reads the private connection file created by `neural-commits-bridge init`.
-Set `FREEHAND_MEMORY_CONNECTION` to its path when using a custom state directory.
+`freehand-local` bundles the [Neural Commits adapter](https://github.com/robit-man/neural-commits-bridge).
+Launch Freehand normally and use `/memory` for status, `/memory init` to bind the current local Ollama
+model, or `/memory read lab/voltage` to read an approved claim. The adapter runs in the Freehand process.
+The first proposal can initialize the private catalog for the configured local Ollama model.
+An existing default companion catalog can be opened directly.
 
 ```sh
 freehand memory status
@@ -530,5 +532,7 @@ freehand memory read lab/voltage --field value
 freehand memory propose proposal.json
 ```
 
-The scope ID is explicit. Read returns the selected fields and their active revision.
-Proposals become eligible for use after independent approval in the companion.
+The scope ID is explicit. Read returns the selected fields and their active revision. Use
+`/memory approve CANDIDATE RECEIPT.json` from the terminal interface after independent review,
+or `/memory rollback SCOPE ANCESTOR EPOCH` to restore an approved ancestor.
+For a separate loopback service, set `FREEHAND_MEMORY_CONNECTION` to its private connection file.

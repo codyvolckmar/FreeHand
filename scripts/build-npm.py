@@ -9,6 +9,11 @@ import subprocess
 import tempfile
 
 
+MEMORY_REPO = "https://github.com/robit-man/neural-commits-bridge.git"
+MEMORY_TAG = "v0.1.0"
+MEMORY_COMMIT = "994ac07dcaba5c00780fd48d4b0734464f052295"
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -16,14 +21,21 @@ def main() -> None:
     out = parser.parse_args().out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as dependency:
         package = Path(tmp)
         subprocess.run(["uv", "build", "--wheel", "--out-dir", str(package)], cwd=root, check=True)
         wheel, = package.glob("freehand_ai-*.whl")
+        subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", MEMORY_TAG,
+                        MEMORY_REPO, dependency], cwd=root, check=True)
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dependency, text=True).strip()
+        if actual != MEMORY_COMMIT:
+            raise RuntimeError("The pinned Neural Commits source revision differs.")
+        subprocess.run(["uv", "build", "--wheel", "--out-dir", str(package)], cwd=dependency, check=True)
+        adapter, = package.glob("neural_commits_bridge-*.whl")
         manifest = {"name": "freehand-local", "version": wheel.name.split("-")[1], "license": "MIT",
                     "description": "Freehand coding agent with Ollama as the default",
                     "bin": {"freehand": "freehand"}, "os": ["darwin", "linux"],
-                    "files": ["freehand", wheel.name, "THIRD_PARTY_NOTICES.md"]}
+                    "files": ["freehand", wheel.name, adapter.name, "THIRD_PARTY_NOTICES.md"]}
         (package / "package.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         for filename in ("freehand", "README.md"):
             shutil.copy2(root / "npm" / filename, package / filename)

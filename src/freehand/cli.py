@@ -234,13 +234,20 @@ def login_openrouter(args: argparse.Namespace, label: str, provider: str | None,
 LLAMACPP = ("llama.cpp server", "http://localhost:8080/v1", "LLAMACPP_API_KEY")   # label, default address, key
 
 
-def llamacpp_models(api_base: str, key: str) -> list[str]:
-    """The models llama-server says it serves (usually one); empty when it cannot be reached."""
+def llamacpp_models(api_base: str, key: str) -> tuple[list[str], str]:
+    """The models llama-server says it serves (usually one), or none and why, in words for the person."""
+    import urllib.error
     try:
         data = auth.get_json(f"{api_base}/models", key or None, timeout=5)
-    except Exception:                                       # down, refused, not JSON: the person names the model
-        return []
-    return [str(m["id"]) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return [], (f"The server at {api_base} refused {'that key' if key else 'a request without a key'}: "
+                        "check the --api-key llama-server was started with.")
+        return [], f"The server at {api_base} answered HTTP {exc.code} when asked for its models."
+    except Exception:                                       # down, not JSON: the person names the model
+        return [], f"Could not list the models at {api_base}; check that llama-server is running there."
+    models = [str(m["id"]) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+    return models, "" if models else f"The server at {api_base} listed no models."
 
 
 def save_llamacpp(api_base: str, key: str, model: str, default: bool = False) -> tuple[list[str], bool]:
@@ -276,9 +283,9 @@ def login_llamacpp(args: argparse.Namespace) -> int:
             print(f"{exc} Nothing was saved.", file=sys.stderr)
             return 1
         key = read_secret(f"{label} API key (the --api-key it was started with; Enter for none): ")
-        models = llamacpp_models(base, key)
-        if not models:
-            print(f"Could not list the models at {base}; check that llama-server is running there.", file=sys.stderr)
+        models, problem = llamacpp_models(base, key)
+        if problem:
+            print(problem, file=sys.stderr)
         offered = models[0] if models else "local"
         model = (getattr(args, "login_model", None) or read_line(f"{label} model", offered)).strip()
     except (EOFError, KeyboardInterrupt):

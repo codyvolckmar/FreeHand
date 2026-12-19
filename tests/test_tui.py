@@ -32,6 +32,11 @@ def test_select_moves_with_arrows_filters_by_typing_and_cancels():
     assert pick("\r", rows, initial=2) == 2
 
 
+def test_an_x10_mouse_code_prompt_toolkit_does_not_list_is_ignored():
+    # GNU screen sends X10 mouse reports; 51 (Ctrl, no button) is not in prompt_toolkit's table and ended the app
+    assert pick("\x1b[M3!!\x1b[B\r", [("Yes", ""), ("No", "")]) == 1
+
+
 def test_pasted_text_and_images_become_placeholders_that_expand_when_sent(tmp_path):
     (tmp_path / "shot.png").write_bytes(PNG)
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())

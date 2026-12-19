@@ -239,7 +239,7 @@ class Terminal:
 
 def test_cli_login_llamacpp_saves_address_key_and_served_model(monkeypatch, capsys):
     seen = []
-    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: seen.append((base, key)) or ["qwen3-coder"])
+    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: seen.append((base, key)) or (["qwen3-coder"], ""))
     Terminal(monkeypatch, ["https://gpu.lan:8443/v1", ""], secret="llama-secret")
     assert cli.main(["login", "llamacpp"]) == 0
     assert seen == [("https://gpu.lan:8443/v1", "llama-secret")] and "llama-secret" not in capsys.readouterr().out
@@ -250,7 +250,7 @@ def test_cli_login_llamacpp_saves_address_key_and_served_model(monkeypatch, caps
 
 
 def test_cli_login_llamacpp_without_a_key_needs_none(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: [])
+    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: ([], "down"))
     monkeypatch.setattr("sys.stdin", io.StringIO(""))               # no key piped in
     assert cli.main(["login", "llamacpp", "--api-base", "http://localhost:8080/v1", "--model", "m"]) == 0
     s = session.load_settings()
@@ -291,3 +291,13 @@ def test_tui_first_start_offers_openrouter_and_llamacpp(pick, way):
               say=lambda *a: None, select=lambda title, rows, **kw: pick,
               login_openrouter=lambda: went.append("openrouter"), login_llamacpp=lambda: went.append("llamacpp"))
     assert ui.Interactive.login(fake) and went == [way]
+
+
+def test_llamacpp_models_says_when_the_key_is_refused(monkeypatch):
+    def refuse(url, token=None, timeout=60):
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+    monkeypatch.setattr(auth, "get_json", refuse)
+    models, problem = cli.llamacpp_models("http://localhost:8080/v1", "wrong")
+    assert models == [] and "refused that key" in problem
+    monkeypatch.setattr(auth, "get_json", lambda url, token=None, timeout=60: {"data": [{"id": "m"}]})
+    assert cli.llamacpp_models("http://localhost:8080/v1", "") == (["m"], "")

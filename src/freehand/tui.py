@@ -26,6 +26,7 @@ from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.history import History
 from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.bindings import mouse as pt_mouse
 from prompt_toolkit.key_binding.bindings.vi import TextObjectType, create_operator_decorator, vi_register_names
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.keys import Keys
@@ -48,6 +49,17 @@ from prompt_toolkit.utils import get_cwidth
 from freehand import meter
 
 Fragments = list[tuple[str, str]]
+
+
+class UnknownMouseCodes(dict):
+    """prompt_toolkit's table of X10 mouse codes, where a code it does not list is dropped instead of raised. GNU
+    screen and some terminals send X10 reports (screen has no SGR mode), and a modifier or a motion code missing
+    from the table (51: Ctrl with no button) ended the app; SGR reports it already drops."""
+    def __missing__(self, code: int) -> tuple:
+        return (MouseButton.UNKNOWN, None, pt_mouse.UNKNOWN_MODIFIER)       # no event type: the handler ignores it
+
+
+pt_mouse.typical_mouse_events = UnknownMouseCodes(pt_mouse.typical_mouse_events)
 SHORTCUTS = [("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
              ("enter", "send"), ("alt+enter", "new line"), ("↑ ↓", "history"), ("ctrl+r", "search history"),
              ("ctrl+g", "edit in $EDITOR"), ("alt+p", "switch model"),

@@ -523,7 +523,8 @@ def test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_bac
 
 def test_a_first_start_can_connect_a_llamacpp_server_with_its_key(tmp_path, isolated_home, monkeypatch):
     seen = []
-    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: seen.append((base, key)) or ["gemma-4", "qwen3"])
+    monkeypatch.setattr(cli, "llamacpp_models",
+                        lambda base, key: seen.append((base, key)) or (["gemma-4", "qwen3"], ""))
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)
     drv.asked("Set up Freehand")
     drv.send("\x1b[B\x1b[B\r")                                    # Connect a llama.cpp server

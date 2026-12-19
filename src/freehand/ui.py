@@ -2713,9 +2713,10 @@ class Interactive:
                                               "it has none.")
         if key is None:
             return
-        done, models = self.wait(f"Asking {base} for its models", lambda: cli.llamacpp_models(base, key))
+        done, got = self.wait(f"Asking {base} for its models", lambda: cli.llamacpp_models(base, key))
         if not done:
             return
+        models, problem = got
         if len(models) > 1:
             got = self.select("Which model?", [(m, "") for m in models])
             if got is None:
@@ -2724,7 +2725,7 @@ class Interactive:
         elif models:
             model = models[0]
         else:
-            self.say(f"Could not list the models at {base}; check that llama-server is running there.", "warn")
+            self.say(problem, "warn")
             model = (self.ask(f"{label} model", "The name to send; llama-server accepts any.", default="local")
                      or "").strip()
             if not model:

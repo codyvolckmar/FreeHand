@@ -28,6 +28,8 @@ def label(config: dict) -> str:
     found = session.service_of(name, base)
     if found and env == identity(session.SERVICES[found])[2]:
         return session.SERVICES[found]["label"]
+    if env == "LLAMACPP_API_KEY":                           # `freehand login llamacpp`: any address of the person's
+        return "llama.cpp server"
     return "Current connection"
 
 

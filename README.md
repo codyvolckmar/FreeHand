@@ -203,7 +203,9 @@ See [Benchmark runs](docs/benchmarks.md) for setup and configuration.
 
 | Provider | How to sign in |
 |---|---|
-| OpenAI (default) | `freehand login`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key |
+| OpenAI (default) | `freehand login chatgpt`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key (plain `freehand login` lists every way) |
+| OpenRouter | `freehand login openrouter --browser` signs in through the browser; `freehand login openrouter` takes a key |
+| llama.cpp server | `freehand login llamacpp`, with its address and the `--api-key` it was started with, if any |
 | Anthropic | `freehand login anthropic`, then `freehand --provider anthropic` |
 | GitHub Copilot (experimental) | [Install the optional SDK](docs/copilot.md), then `freehand login copilot` |
 | Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |

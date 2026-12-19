@@ -221,3 +221,73 @@ def test_web_adds_openrouter_by_signing_in(web, monkeypatch):
                  ".some(c => c.textContent.includes('OpenRouter') && c.textContent.includes('Ready'))", timeout=15)
     assert auth.Store().api_keys()["OPENROUTER_API_KEY"] == KEY
     assert session.load_settings()["api_base"] == "https://openrouter.ai/api/v1"
+
+
+class Terminal:
+    """A person at a terminal typing *lines*, one per question; keys go to getpass like a real one."""
+    def __init__(self, monkeypatch, lines, secret=""):
+        self.lines = list(lines)
+        monkeypatch.setattr("sys.stdin", self)
+        monkeypatch.setattr("getpass.getpass", lambda prompt="": secret)
+
+    def isatty(self):
+        return True
+
+    def readline(self):
+        return self.lines.pop(0) + "\n" if self.lines else ""
+
+
+def test_cli_login_llamacpp_saves_address_key_and_served_model(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: seen.append((base, key)) or ["qwen3-coder"])
+    Terminal(monkeypatch, ["https://gpu.lan:8443/v1", ""], secret="llama-secret")
+    assert cli.main(["login", "llamacpp"]) == 0
+    assert seen == [("https://gpu.lan:8443/v1", "llama-secret")] and "llama-secret" not in capsys.readouterr().out
+    assert auth.Store().api_keys()["LLAMACPP_API_KEY"] == "llama-secret"
+    s = session.load_settings()
+    assert (s["provider"], s["api_base"], s["model"], s["api_key_env"]) == (
+        providers.CHAT, "https://gpu.lan:8443/v1", "qwen3-coder", "LLAMACPP_API_KEY")
+
+
+def test_cli_login_llamacpp_without_a_key_needs_none(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: [])
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))               # no key piped in
+    assert cli.main(["login", "llamacpp", "--api-base", "http://localhost:8080/v1", "--model", "m"]) == 0
+    s = session.load_settings()
+    assert (s["api_base"], s["model"], s["auth"]) == ("http://localhost:8080/v1", "m", "none")
+    assert "LLAMACPP_API_KEY" not in auth.Store().api_keys()
+
+
+def test_cli_login_llamacpp_refuses_plain_http_to_another_machine(capsys):
+    assert cli.main(["login", "llamacpp", "--api-base", "http://192.168.1.5:8080/v1"]) == 1
+    assert "HTTPS" in capsys.readouterr().err and "provider" not in session.load_settings()
+
+
+def test_bare_login_at_a_terminal_asks_which_way(monkeypatch, capsys):
+    monkeypatch.setattr(auth, "login", lambda *a, **kw: pytest.fail("ChatGPT was not picked"))
+    monkeypatch.setattr(openrouter, "sign_in", lambda **kw: KEY)
+    Terminal(monkeypatch, ["2"])
+    assert cli.main(["login"]) == 0
+    out = capsys.readouterr().out
+    assert "llama.cpp server" in out and "Signed in with OpenRouter" in out
+    Terminal(monkeypatch, [""])
+    assert cli.main(["login"]) == 1                               # nothing picked: nothing changes
+
+
+def test_bare_login_from_a_script_still_signs_in_with_chatgpt(monkeypatch):
+    called = []
+    monkeypatch.setattr(auth, "login", lambda *a, **kw: called.append(1) or (_ for _ in ()).throw(
+        auth.AuthError("stop")))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["login"]) == 1 and called == [1]
+
+
+@pytest.mark.parametrize("pick, way", [(1, "openrouter"), (2, "llamacpp")])
+def test_tui_first_start_offers_openrouter_and_llamacpp(pick, way):
+    from types import SimpleNamespace as NS
+    from freehand import ui
+    went = []
+    fake = NS(agent=NS(cfg={"provider": providers.CHAT, "api_base": "http://x"}), adopt_credentials=lambda: True,
+              say=lambda *a: None, select=lambda title, rows, **kw: pick,
+              login_openrouter=lambda: went.append("openrouter"), login_llamacpp=lambda: went.append("llamacpp"))
+    assert ui.Interactive.login(fake) and went == [way]

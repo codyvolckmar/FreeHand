@@ -24,7 +24,7 @@ from rich.text import Text
 from fakes import FakeResponses, call, say
 from repl_driver import Driver, wait_until
 from test_mcp import STDIO_SERVER
-from freehand import brand, meter, session, style, tui, ui
+from freehand import brand, cli, meter, session, style, tui, ui
 from freehand.runtime import auth, providers
 
 DARK, LIGHT = style.PALETTES["dark"], style.PALETTES["light"]
@@ -364,7 +364,7 @@ def test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_
     first = session.create(work, interactive=True)
     drv = Session(first, work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\r")                                    # Paste an Anthropic API key
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\r")                    # Paste an Anthropic API key
     drv.asked("Anthropic API key")
     drv.send("sk-ant-never-shown\r")
     drv.back()
@@ -388,7 +388,7 @@ def test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it(
     work.mkdir()
     drv = Session(session.create(work, interactive=True), work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")              # another service
     drv.asked("Which service?")
     drv.send("deepseek\r")
     drv.asked("DeepSeek API key")
@@ -408,7 +408,7 @@ def test_a_first_start_can_pick_aimlapi_and_the_session_uses_it(tmp_path, isolat
     work.mkdir()
     drv = Session(session.create(work, interactive=True), work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")              # another service
     drv.asked("Which service?")
     drv.send("ai/ml api\r")
     drv.asked("AI/ML API API key")
@@ -429,7 +429,7 @@ def test_a_first_start_can_pick_amazon_bedrock_and_name_its_region(tmp_path, iso
     work.mkdir()
     drv = Session(session.create(work, interactive=True), work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")              # another service
     drv.asked("Which service?")
     drv.send("amazon bedrock\r")
     drv.asked("Amazon Bedrock region")
@@ -452,7 +452,7 @@ def test_a_first_start_can_pick_azure_openai_and_name_its_resource_and_deploymen
     work.mkdir()
     drv = Session(session.create(work, interactive=True), work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")              # another service
     drv.asked("Which service?")
     drv.send("azure openai\r")
     drv.asked("Azure OpenAI resource")
@@ -482,7 +482,7 @@ def test_a_first_start_can_pick_vertex_ai_and_only_its_project_is_asked_for(tmp_
     work.mkdir()
     drv = Session(session.create(work, interactive=True), work)
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")              # another service
     drv.asked("Which service?")
     drv.send("google vertex\r")
     drv.asked("Google Vertex AI project")
@@ -521,6 +521,26 @@ def test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_bac
     drv.quit()
 
 
+def test_a_first_start_can_connect_a_llamacpp_server_with_its_key(tmp_path, isolated_home, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "llamacpp_models", lambda base, key: seen.append((base, key)) or ["gemma-4", "qwen3"])
+    drv = Session(session.create(tmp_path, interactive=True), tmp_path)
+    drv.asked("Set up Freehand")
+    drv.send("\x1b[B\x1b[B\r")                                    # Connect a llama.cpp server
+    drv.asked("llama.cpp server address")
+    drv.send("\x15https://gpu.lan:8443/v1\r")
+    drv.asked("llama.cpp server API key")
+    drv.send("llama-secret\r")
+    drv.asked("Which model?")
+    drv.send("\x1b[B\r")
+    drv.back()
+    assert seen == [("https://gpu.lan:8443/v1", "llama-secret")] and "llama-secret" not in drv.out
+    cfg = drv.app.agent.cfg
+    assert (cfg["provider"], cfg["api_base"], cfg["model"]) == ("openai-chat", "https://gpu.lan:8443/v1", "qwen3")
+    assert providers.api_key("LLAMACPP_API_KEY") == "llama-secret"
+    drv.quit()
+
+
 def test_login_lists_the_ways_and_esc_leaves_everything_as_it_was(tmp_path, isolated_home, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)
@@ -530,14 +550,14 @@ def test_login_lists_the_ways_and_esc_leaves_everything_as_it_was(tmp_path, isol
     said(drv, "Nothing to sign requests with yet: /login brings the choices back.")
     drv.send("/login\r")
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service: a gateway or a local server
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r")              # another service: a gateway or a local server
     drv.asked("Which service?")
     drv.send("gateway\r")
     drv.back()
     said(drv, "docs/gateway.md")
     drv.send("/login\r")
     drv.asked("Set up Freehand")
-    drv.send("\x1b[B\r")                                          # an OpenAI key, then no key after all
+    drv.send("\x1b[B\x1b[B\x1b[B\r")                          # an OpenAI key, then no key after all
     drv.asked("OpenAI API key")
     drv.send("\x1b")
     drv.back()
@@ -553,7 +573,7 @@ def test_a_second_key_asks_before_it_changes_the_provider_of_new_sessions(tmp_pa
     drv.back()                                                    # there is a key: no question at the start
     drv.send("/login\r")
     drv.asked("Sign in")
-    drv.send("\x1b[B\x1b[B\r")
+    drv.send("\x1b[B\x1b[B\x1b[B\x1b[B\r")
     drv.asked("Anthropic API key")
     drv.send("sk-ant-second\r")
     drv.asked("Use Anthropic for new sessions?")

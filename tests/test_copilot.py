@@ -529,13 +529,13 @@ def test_invalid_copilot_settings_never_start_the_adapter(monkeypatch, tmp_path)
 def test_tui_copilot_login_is_offered_without_changing_other_choices(monkeypatch):
     picked, asked, said = [], [], []
     agent = NS(cfg={"provider": "copilot"})
-    answers = [4, 0, 4, 1, 4, None]
+    answers = [6, 0, 6, 1, 6, None]
     def choose(title, rows, **kwargs):
         if "sign-in in a file" in title:
             asked.append(kwargs["subtitle"])
             assert [r[0] for r in rows] == ["Continue", "Cancel"]
         else:
-            assert rows[0][0] == "Continue with ChatGPT" and "Copilot" in rows[4][0]
+            assert rows[0][0] == "Continue with ChatGPT" and "Copilot" in rows[6][0]
         return answers.pop(0)
     fake = NS(agent=agent, select=choose, adopt_credentials=lambda: True, say=lambda *args: said.append(args[0]))
     monkeypatch.setattr(cli, "login_copilot", lambda args: picked.append((args.default, args.allow_plaintext)))

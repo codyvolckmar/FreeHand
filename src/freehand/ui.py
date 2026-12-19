@@ -2608,6 +2608,8 @@ class Interactive:
         this session has it afterwards."""
         missing = session.credentials_problem(self.agent.cfg) is not None
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
+                ("Sign in with OpenRouter", "opens the browser; OpenRouter issues a key on your account"),
+                ("Connect a llama.cpp server", "its address, and the key it was started with if any"),
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
                 ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
@@ -2615,6 +2617,14 @@ class Interactive:
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
+        if pick == 1:
+            self.login_openrouter()
+            return Interactive.finish_login(self, missing)
+        if pick == 2:
+            self.login_llamacpp()
+            return Interactive.finish_login(self, missing)
+        if pick is not None and pick >= 3:
+            pick -= 2                                                # the rows below keep their old numbers
         if pick == 3:
             other = [k for k in (*cli.KEY_SERVICES, *cli.GOOGLE_SERVICES) if k not in ("openai", "anthropic")]
             rows = [((cli.KEY_SERVICES.get(k) or cli.GOOGLE_SERVICES[k])[0],
@@ -2649,10 +2659,79 @@ class Interactive:
             self.login_chatgpt()
         elif pick in (1, 2):
             self.login_key(("openai", "anthropic")[pick - 1])
-        ready = self.adopt_credentials() if pick is not None else not missing
+        return Interactive.finish_login(self, missing, pick is not None)
+
+    def finish_login(self, missing: bool, picked: bool = True) -> bool:
+        """After the list: whether this session can sign its requests now, said when it still cannot."""
+        ready = self.adopt_credentials() if picked else not missing
         if missing and not ready:
             self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
         return ready
+
+    def login_openrouter(self) -> None:
+        """OpenRouter's browser sign-in: it issues a key on the person's account, kept like a pasted one."""
+        from freehand import openrouter
+        if cli.remote_sign_in():
+            self.say("The browser sign-in ends on this machine, which your browser cannot reach from here. "
+                     "Paste a key instead: /login, then Another service, then OpenRouter.", "warn")
+            return
+
+        def notify(text: str) -> None:
+            words, _, url = text.partition("\n")
+            self.say(words)
+            self.c.print(Text(url, style="accent"), overflow="fold", crop=False)
+        try:
+            done, key = self.wait("Waiting for the OpenRouter sign-in in your browser",
+                                  lambda: openrouter.sign_in(notify=notify))
+        except auth.AuthError as exc:
+            self.say(f"Sign-in failed: {exc}", "err")
+            return
+        if not done:
+            self.say("Stopped waiting for the browser; nothing was changed.", "dim")
+            return
+        label, provider, name = cli.KEY_SERVICES["openrouter"]
+        said, _ = cli.save_key(label, provider, name, key, default=True, service="openrouter")
+        del key
+        self.say("Signed in with OpenRouter.", "ok")
+        for line in said[1:]:
+            self.say(line, "dim")
+
+    def login_llamacpp(self) -> None:
+        """A llama-server here or on another machine: its address, its key (if started with --api-key), its model."""
+        from freehand import workbench
+        label, offered, _ = cli.LLAMACPP
+        base = self.ask(f"{label} address", "Plain http only for this machine; another machine needs https.",
+                        default=offered)
+        if base is None:
+            return
+        try:
+            base = workbench.endpoint(base.strip())
+        except ValueError as exc:
+            self.say(f"{exc} Nothing was saved.", "dim")
+            return
+        key = self.secret(f"{label} API key", "The --api-key llama-server was started with. Leave it empty if "
+                                              "it has none.")
+        if key is None:
+            return
+        done, models = self.wait(f"Asking {base} for its models", lambda: cli.llamacpp_models(base, key))
+        if not done:
+            return
+        if len(models) > 1:
+            got = self.select("Which model?", [(m, "") for m in models])
+            if got is None:
+                return
+            model = models[got]
+        elif models:
+            model = models[0]
+        else:
+            self.say(f"Could not list the models at {base}; check that llama-server is running there.", "warn")
+            model = (self.ask(f"{label} model", "The name to send; llama-server accepts any.", default="local")
+                     or "").strip()
+            if not model:
+                return
+        said, _ = cli.save_llamacpp(base, key, model, default=True)
+        for line in said:
+            self.say(line, "ok")
 
     def login_chatgpt(self) -> None:
         store = auth.Store()

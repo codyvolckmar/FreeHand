@@ -164,7 +164,7 @@ def test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings(
     fill(chrome_page, "Extra request parameters (JSON)", '{}')
     fill(chrome_page, "Endpoint", "https://user:password@example.invalid/v1")
     save(chrome_page)
-    chrome_page.wait_for("$('notice').textContent.includes('Invalid endpoint URL')")
+    chrome_page.wait_for("$('notice').textContent.includes('without credentials')")
     assert session.read_settings() == before and not auth.Store().api_keys()
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "unsaved-model"
 

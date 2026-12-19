@@ -283,7 +283,7 @@ def _apply_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
 class _Callback:
     """Loopback listener for the browser redirect. It is started before the browser opens."""
 
-    def __init__(self, state: str, port: int) -> None:
+    def __init__(self, state: str, port: int, service: str = "ChatGPT") -> None:
         self.state = state
         self.result: dict[str, str] = {}
         self.done = threading.Event()
@@ -312,7 +312,7 @@ class _Callback:
                     self._page(400, "This sign-in link does not match the pending Freehand sign-in.")
                     return
                 if q.get("error"):
-                    self._page(400, "ChatGPT was not connected. You can close this window.")
+                    self._page(400, f"{service} was not connected. You can close this window.")
                 elif not q.get("code"):
                     self._page(400, "The callback did not contain an authorization code.")
                     q = {"error": "missing_code"}

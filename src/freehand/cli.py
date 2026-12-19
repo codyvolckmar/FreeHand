@@ -209,6 +209,28 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
     return 0
 
 
+def login_openrouter(args: argparse.Namespace, label: str, provider: str | None, name: str) -> int:
+    """The OpenRouter browser sign-in: OpenRouter issues a key on the person's account, kept like a pasted one."""
+    from freehand import openrouter
+    if remote_sign_in():
+        print("The browser sign-in ends on this machine, which your browser cannot reach from here. Paste a key "
+              "instead: `freehand login openrouter`.", file=sys.stderr)
+        return 1
+    try:
+        key = openrouter.sign_in(open_browser=(lambda url: None) if args.no_browser else None)
+    except auth.AuthError as exc:
+        print(f"Sign-in failed: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 1
+    said, other_default = save_key(label, provider, name, key, default=args.default, service=args.service)
+    print("Signed in with OpenRouter.\n" + "\n".join(said))
+    if other_default:
+        print("Make it the default: `freehand login openrouter --browser --default`.")
+    return 0
+
+
 def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
     """On a machine reached over SSH, or in a container, the browser that signs in is on another computer, and the
     sign-in ends at 127.0.0.1 on this one, which that browser cannot reach. What to do about it, or None here."""
@@ -270,6 +292,8 @@ def cmd_login(args: argparse.Namespace) -> int:
     if args.service in GOOGLE_SERVICES and not args.key_env:
         return login_google(args)
     target = key_target(args)
+    if target and args.service == "openrouter" and getattr(args, "browser", False) and not args.key_env:
+        return login_openrouter(args, *target)
     if target:
         return login_key(args, *target)
     store = auth.Store()
@@ -1267,6 +1291,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
+    p.add_argument("--browser", action="store_true", help="openrouter: sign in through the browser instead of "
+                   "pasting a key (OpenRouter issues one on your account)")
     p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
                    "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)

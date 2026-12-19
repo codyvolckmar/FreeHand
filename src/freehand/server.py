@@ -663,6 +663,43 @@ class Hub:
         ready.wait(20)
         return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
 
+    def sign_in_openrouter(self, cid: str | None = None) -> dict[str, Any]:
+        """Start the OpenRouter sign-in. The key it issues is saved under the saved connection *cid*'s variable,
+        or as the OpenRouter service's key, like one pasted there."""
+        from freehand import openrouter
+        env = None
+        if cid is not None:
+            from freehand import connections
+            profiles = session.read_settings().get("connections") or {}
+            if not isinstance(profiles, dict) or cid not in profiles:
+                raise ApiError(404, "Connection not found.")
+            env = connections.credential(profiles[cid]["config"])["variable"]
+            if not env:
+                raise ApiError(400, "This connection has no key variable.")
+        state: dict[str, Any] = {"url": None, "error": None, "done": False, "service": "openrouter"}
+        ready = threading.Event()
+
+        def opened(url: str) -> None:
+            state["url"] = url
+            ready.set()
+
+        def run() -> None:
+            try:
+                key = openrouter.sign_in(open_browser=opened, notify=lambda text: None)
+                if env:
+                    auth.Store().set_api_key(env, key)
+                else:
+                    self.save_key("openrouter", key)
+                state["done"] = True
+            except Exception as exc:  # noqa: BLE001  (AuthError, no network: all are told to the person)
+                state["error"] = str(exc) or exc.__class__.__name__
+            ready.set()
+
+        self.signin = state
+        threading.Thread(target=run, name="freehand-openrouter-signin", daemon=True).start()
+        ready.wait(20)
+        return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
+
     def remove(self, sid: str) -> None:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
         c = self.controller(sid)
@@ -1173,6 +1210,9 @@ class Handler(BaseHTTPRequestHandler):
                 return {"signin": hub.sign_in()}
             if data.get("service") == "copilot":
                 return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
+            if data.get("service") == "openrouter" and data.get("browser") is True:
+                cid = data.get("id")
+                return {"signin": hub.sign_in_openrouter(cid if isinstance(cid, str) else None)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),
                          make_default=bool(data.get("default")))
             return hub.settings(hub.location(data))

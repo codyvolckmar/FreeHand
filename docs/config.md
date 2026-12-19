@@ -52,13 +52,16 @@ file; a session started with another `--provider` does not take them.
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,
 default model, effort and model-specific overrides. **Add connection** starts with a built-in service,
-ChatGPT sign-in, Ollama, LM Studio or a custom compatible endpoint. Give each connection a recognizable name;
+ChatGPT sign-in, Ollama, LM Studio, a llama.cpp server or a custom compatible endpoint. Give each connection a recognizable name;
 two connections may use the same model ID without sharing their settings.
 
 1. Choose a preset and name the connection. Expand **Connection & authentication** to edit the protocol,
    endpoint, key variable, gateway JSON or extra request parameters. New connections show these fields immediately.
 2. Save a key, refer to an environment variable, sign in with ChatGPT through **Accounts and keys**, or use
-   no authentication for a local OpenAI-compatible server. ChatGPT sign-in requires the official Responses
+   no authentication for a local OpenAI-compatible server. **Sign in with OpenRouter** opens OpenRouter, which
+   issues a key on your account and saves it for that connection. A **llama.cpp server** takes the address
+   llama-server listens on and, if it was started with `--api-key`, that key; another machine must be reached
+   over HTTPS. ChatGPT sign-in requires the official Responses
    endpoint; Anthropic Messages currently requires an API key.
 3. Save the connection. **Load models** explicitly refreshes **that saved connection's** model list, even when
    another connection is the default. Save connection or credential changes first. Select a model or type its exact ID.

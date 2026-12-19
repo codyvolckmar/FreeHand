@@ -16,6 +16,7 @@ git diff | freehand -p -  # headless: the task is read from standard input
 freehand check            # a few small live requests that confirm the sign-in works end to end
 freehand --provider anthropic        # Claude through the Anthropic API (ANTHROPIC_API_KEY)
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model <id> --api-key-env OPENROUTER_API_KEY
+freehand login openrouter --browser   # sign in with OpenRouter; it issues a key on your account
 freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
 freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)

@@ -1308,8 +1308,9 @@
       if (!active(body)) return;
       body.classList.add("models-simple");
       const ordered = [...data.presets.filter((p) => p.id === "chatgpt"),
-        ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio"].includes(p.id)),
-        ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
+        ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio", "llamacpp"].includes(p.id)),
+        ...["ollama", "lmstudio", "llamacpp", "custom"].map((id) => data.presets.find((p) => p.id === id))
+          .filter(Boolean)];
       // the service a connection is to; none for a gateway, which routes each model where its name says, whatever
       // the endpoint left beside it
       const serviceOf = (p) => p.config.gateway ? null : data.presets.find((x) => x.name === p.name)
@@ -1460,8 +1461,12 @@
             const change = button(tr("Replace", "更换"), () => { modelsView.replacing = true; draw(); });
             return sub(tr("API key", "API 密钥"), where, change);
           }
+          const viaOpenRouter = /^https:\/\/openrouter\.ai(\/|$)/.test(p.config.api_base || "") && !p.config.gateway
+            ? [button(tr("Sign in with OpenRouter", "使用 OpenRouter 登录"), () => signIn(() => request("connections")
+              .then((d) => { data = d; modelsView.replacing = false; if (active(body)) draw(); }), "openrouter", false,
+            { browser: true, id: p.id }))] : [];
           const r = sub(tr("API key", "API 密钥"), where || tr("Paste the key from your account with this service.",
-            "粘贴你在这个服务上的账户密钥。"), box, keep);
+            "粘贴你在这个服务上的账户密钥。"), box, keep, ...viaOpenRouter);
           r.classList.add("key-entry");
           box.addEventListener("keydown", (event) => { if (event.key === "Enter") keep.click(); });
           if (!where) setTimeout(() => box.isConnected && box.focus());
@@ -1716,6 +1721,8 @@
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
+              : preset.id === "llamacpp" ? tr("Your llama-server, optional key", "你的 llama-server，可选密钥")
+              : preset.id === "openrouter" ? tr("Sign in or API key", "登录或 API 密钥")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
                   : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
                     : tr("API key", "API 密钥");
@@ -1755,6 +1762,12 @@
             });
           speaks.querySelectorAll("button").forEach((b, i) => { b.dataset.value = ["openai-chat", "anthropic"][i]; });
           rows.push(card(tr("Speaks", "接口类型"), "", speaks));
+        } else if (preset.id === "llamacpp") {
+          rows.push(card(tr("Name", "名称"), tr("How it is listed here.", "在列表中显示的名称。"), named));
+          fieldsOf.api_base = textBox(config.api_base || "", "url", "http://localhost:8080/v1");
+          fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
+          rows.push(card(tr("Address", "地址"), tr("Where llama-server listens, on this computer or another, "
+            + "ending in /v1.", "llama-server 的监听地址（本机或其他机器），以 /v1 结尾。"), fieldsOf.api_base));
         } else if (config.auth === "none") {
           fieldsOf.api_base = textBox(config.api_base || "", "url", "http://localhost…");
           fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
@@ -1789,8 +1802,12 @@
           const known = data.items.find((p) => p.config.api_key_env && p.config.api_key_env === config.api_key_env
             && p.credential?.ready);
           rows.push(card(tr("API key", "API 密钥"), known ? tr("Already on this computer; leave empty to use it.",
-            "本机已有这个服务的密钥，留空即可使用。") : tr(`From your ${name || "service"} account.`,
-            `在你的 ${name || "服务"} 账户中获取。`), key));
+            "本机已有这个服务的密钥，留空即可使用。") : preset.id === "llamacpp"
+            ? tr("The --api-key llama-server was started with. Leave empty if it has none.",
+              "llama-server 启动时的 --api-key。没有则留空。")
+            : preset.id === "openrouter" ? tr("Paste a key, or leave empty and sign in with OpenRouter below.",
+              "粘贴密钥，或留空并在下方使用 OpenRouter 登录。")
+            : tr(`From your ${name || "service"} account.`, `在你的 ${name || "服务"} 账户中获取。`), key));
         }
         // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
         if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
@@ -1823,12 +1840,16 @@
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
+          if (preset.id === "llamacpp") {
+            if (!config.api_base) throw new Error(tr("Enter the server's address.", "请填写服务器地址。"));
+            config.auth = key.value.trim() ? "api_key" : "none";
+          }
           // a connection to this service that never worked (a new install's own) is finished, not doubled
           const unfinished = preset.id !== "custom" && data.items.find((p) => serviceOf(p)?.id === preset.id
             && !p.credential?.ready);
           // a local server or a custom endpoint has no model anyone could name in advance: it is saved first, and
           // made the default once a model is chosen from what it lists
-          const later = asDefault && !config.model && ["ollama", "lmstudio", "custom"].includes(preset.id);
+          const later = asDefault && !config.model && ["ollama", "lmstudio", "llamacpp", "custom"].includes(preset.id);
           const result = await post("connection", unfinished
             ? { id: unfinished.id, name: unfinished.name, config: { ...unfinished.config, ...config },
               key: key.value.trim() || null, default: asDefault && !later }
@@ -1854,12 +1875,20 @@
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
             button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => ready ? create() : signIn(create), "ink")));
+        } else if (preset.id === "openrouter") {
+          // the sign-in saves OpenRouter's own key, which the new connection then uses
+          nodes.push(actions(tr("Signing in opens OpenRouter, which issues a key on your account.",
+            "登录会打开 OpenRouter，它会在你的账户上签发密钥。"),
+          button(tr("Sign in with OpenRouter", "使用 OpenRouter 登录"), () => signIn(create, "openrouter", false,
+            { browser: true })),
+          button(tr("Add connection", "添加连接"), create, "ink")));
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
-      const signIn = async (then, service = "chatgpt", agreed = false) => {
-        let { signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service });
+      const signIn = async (then, service = "chatgpt", agreed = false, extra = {}) => {
+        let { signin } = await api("/api/login", agreed ? { service, allow_plaintext: true, ...extra }
+          : { service, ...extra });
         if (signin?.consent) {
           // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
           // code is issued, instead of authorizing on GitHub and being refused afterwards.
@@ -1870,7 +1899,8 @@
             + `${signin.consent} 下的文件中，而不是钥匙串里。`));
           ask.setAttribute("role", "group");
           ask.append(actions("", button(tr("Cancel", "取消"), () => ask.remove()),
-            button(tr("Continue", "继续"), () => { ask.remove(); return signIn(then, service, true); }, "ink")));
+            button(tr("Continue", "继续"), () => { ask.remove(); return signIn(then, service, true, extra); },
+              "ink")));
           body.querySelector(".signin-consent")?.remove();
           body.prepend(ask);
           return;

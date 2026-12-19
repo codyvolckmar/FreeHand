@@ -245,13 +245,15 @@ def endpoint(value: Any) -> str:
     require(isinstance(value, str), "An endpoint must be a URL.")
     try:
         parsed = urlsplit(value)
-        require(parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username
-                and not parsed.password and not parsed.query and not parsed.fragment,
-                "Use an http(s) endpoint without credentials, query parameters or fragments.")
-        require(parsed.scheme == "https" or parsed.hostname in ("127.0.0.1", "localhost", "::1"),
-                "Remote endpoints must use HTTPS. HTTP is allowed only on loopback.")
+        host = parsed.hostname
     except ValueError:
         raise WorkbenchError("Invalid endpoint URL.") from None
+    # outside the try: WorkbenchError is a ValueError, and these say what to change
+    require(parsed.scheme in ("http", "https") and host and not parsed.username
+            and not parsed.password and not parsed.query and not parsed.fragment,
+            "Use an http(s) endpoint without credentials, query parameters or fragments.")
+    require(parsed.scheme == "https" or host in ("127.0.0.1", "localhost", "::1"),
+            "Remote endpoints must use HTTPS. HTTP is allowed only on loopback.")
     return value.rstrip("/")
 
 

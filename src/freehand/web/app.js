@@ -3410,6 +3410,7 @@ const showArchived = guard(async (p) => {
 function sessionMenu(id, title, flags = {}, anchor = $("more"), extra = []) {
   return [
     ["Rename", () => renameSession(id, title)],
+    ["Fork conversation", () => forkSession(id)],
     ...(flags.archived ? [] : [[flags.pinned ? "Unpin" : "Pin to the top", () => flagSession(id, "pinned",
                                                                                          !flags.pinned)]]),
     [flags.archived ? "Unarchive" : "Archive", () => flagSession(id, "archived", !flags.archived)],
@@ -4513,6 +4514,8 @@ const COMMANDS = [
   ["/diff", "what the files changed since your last message", () => showChanges()],
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
+  ["/fork", "copy this conversation into a new chat in the same folder (also /branch)",
+   () => forkSession(view.session)],
   ["/context", "look inside the model's context", () => showContext()],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
@@ -4534,7 +4537,7 @@ const COMMANDS = [
 // "ran", "unknown" (said so, the text stays in the input), or "message": a command that is a message (the server
 // puts in its text), or a path such as /usr/local/bin, sent as it is.
 function runCommand(text) {
-  const name = text.split(/\s/)[0];
+  const name = text.split(/\s/)[0] === "/branch" ? "/fork" : text.split(/\s/)[0];   // as in the terminal
   const found = COMMANDS.find((c) => c[0] === name);
   if (found) { found[2](); return "ran"; }
   if (view.commands.some((c) => `/${c.name}` === name.toLowerCase())) return "message";
@@ -5633,6 +5636,16 @@ const branch = guard(async (n) => {
   await openSession(done.id);
   loadOverview();
   toast("branched into a new chat");
+});
+
+// The whole conversation into a new chat in the same folder; the one forked stays as it was.
+const forkSession = guard(async (id) => {
+  if (!id) { toast("there is no session yet"); return; }
+  if (id === view.session && view.state && view.state.busy) { toast("this waits until the model is done"); return; }
+  const done = await api(`/api/sessions/${id}/branch`, {});
+  await openSession(done.id);
+  loadOverview();
+  toast("forked into a new chat");
 });
 
 function pickRewind() {

@@ -72,7 +72,7 @@ MAX_LISTED = 60                                   # projects in the sidebar, and
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
-                 "skills", "login", "settings", "help", "pin", "archive")
+                 "skills", "login", "settings", "help", "pin", "archive", "fork", "branch")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
             "next_question": (None, False, True)}
@@ -1302,7 +1302,13 @@ class Handler(BaseHTTPRequestHandler):
                 hub.flag(parts[2], name, bool(data.get("on")))
                 return {"state": c.state()}
             if action == "branch":
-                return {"id": c.branch(int(data.get("n", -1))).name}
+                # without n, the whole conversation: a fork from the menu or /fork
+                n = data.get("n")
+                if n is None:
+                    n = len(c.asked()) - 1
+                    if n < 0:
+                        raise ApiError(400, "Nothing to fork yet: send a message first.")
+                return {"id": c.branch(int(n)).name}
             if action == "delete":
                 hub.remove(parts[2])
                 return {"ok": True}

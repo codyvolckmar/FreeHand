@@ -799,3 +799,29 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
         stop(httpd, srv)
+
+
+def test_a_conversation_is_forked_from_its_menu_and_with_slash_fork(tmp_path, isolated_home, page):
+    srv = FakeResponses([[say("First answer.")]])
+    httpd, hub = serve(tmp_path, srv.url, page)
+    pick = "[...document.querySelectorAll('.pop button')].find(b => b.textContent === %r).click()"
+    try:
+        _type(page, "plan the work")
+        _press(page, "Enter", 13)
+        page.wait_for("view.session && view.state && !view.state.busy && [...document.querySelectorAll('#log .say')]"
+                      ".some(n => n.textContent.includes('First answer.'))", timeout=15)
+        first = page.eval("view.session")
+        session.set_title(session.sessions_dir() / first, "Plans")
+        page.eval("document.getElementById('more').click()")
+        page.eval(pick % "Fork conversation")
+        page.wait_for(f"view.session && view.session !== {json.dumps(first)} && view.state?.title === 'Plans (branch)'"
+                      " && [...document.querySelectorAll('#log .say')].some(n => n.textContent.includes('First answer.'))")
+        forked = page.eval("view.session")
+        assert page.eval("view.state.cwd") == str(tmp_path.resolve())
+        assert session.info(session.sessions_dir() / forked)["cwd"] == str(tmp_path.resolve())
+        page.eval("runCommand('/branch')")                      # the terminal's other name for /fork
+        page.wait_for(f"view.session && ![{json.dumps(first)}, {json.dumps(forked)}].includes(view.session)")
+        assert len(session.for_cwd(tmp_path.resolve())) == 3
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)

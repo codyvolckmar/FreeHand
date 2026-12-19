@@ -791,6 +791,36 @@ def test_a_reply_branches_into_a_new_chat_that_holds_the_conversation_up_to_it(p
         srv.close()
 
 
+def test_fork_without_a_reply_number_copies_the_whole_conversation_in_the_same_folder(project):
+    srv = FakeResponses([[say("One.")], [say("Two.")], [say("Fork answer.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid, seen = project.request("/api/sessions", {})[1]["id"], []
+        at = f"/api/sessions/{sid}"
+        status, data = project.request(at + "/branch", {})
+        assert status == 400 and "Nothing to fork yet" in data["error"]
+        project.events(sid, seen)
+        for k, text in enumerate(["first", "second"], 1):
+            project.request(at + "/message", {"text": text})
+            wait_until(lambda: sum(e["type"] == "idle" for e in seen) == k, what=f"turn {k}")
+        before = (session.sessions_dir() / sid / "transcript.json").read_text()
+        status, made = project.request(at + "/branch", {})                    # /fork, or the menu's Fork
+        assert status == 200 and made["id"] != sid
+        status, opened = project.request(f"/api/sessions/{made['id']}")
+        assert [e["text"] for e in opened["history"] if e["type"] == "assistant"] == ["One.", "Two."]
+        assert opened["state"]["cwd"] == str(project.hub.cwd)
+        assert json.loads((session.sessions_dir() / made["id"] / "config.json").read_text())["workdir"] == str(
+            project.hub.cwd)
+        assert (session.sessions_dir() / sid / "transcript.json").read_text() == before
+        project.request(f"/api/sessions/{made['id']}/message", {"text": "go on"})
+        wait_until(lambda: len(srv.requests) == 3, what="the fork's turn")
+        sent = json.dumps(srv.requests[2]["input"])
+        assert all(t in sent for t in ("first", "One.", "second", "Two.", "go on"))
+    finally:
+        srv.close()
+
+
 def test_a_session_is_named_after_its_first_exchange_unless_the_person_named_it(project, monkeypatch):
     monkeypatch.setattr(session, "auto_titles", lambda: True)
     srv = FakeResponses([[say("Use a bisect.")], [say("“Finding a slow commit.”")], [say("Again.")]])

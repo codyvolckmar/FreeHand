@@ -192,6 +192,10 @@ def base_model(model: Any) -> str:
             return low[i:]
     return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
 
+GOALS_KEPT = 20      # protect_goal: the person's most recent messages that are kept
+GOAL_NOTE = ("[harness] protect_goal is on and your transcript edit removed this message from the person, "
+             "so it is restored here:\n\n")
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-6-astra",
     "api_base": "https://api.openai.com/v1",
@@ -228,6 +232,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stream_max_retries": 5,
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
+    "protect_goal": False,
+    "done_check_retries": 3,
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
@@ -273,6 +279,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
+        "protect_goal": "a transcript edit that drops a message of the person's has it put back as a harness note",
+        "done_check_retries": "how often the person's pre_done hook may send a finished turn back (0 = never)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
     },
@@ -771,6 +779,8 @@ class Agent:
         self._keepalive_off = False
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
+        # the person's check of a turn the model ends (hooks.py); a reason sends the turn back to the model
+        self.pre_done_hook: Callable[[str, bool], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
@@ -976,6 +986,32 @@ class Agent:
             self.save_transcript()
             self.save_meta()
 
+    def remember_goal(self, text: str) -> None:
+        """protect_goal: keep the person's words. The context block before a session's first message (instructions
+        files, skills) is the model's to prune and is left out."""
+        if self.cfg.get("protect_goal") is not True:
+            return
+        if text.startswith("<context>\n") and "\n</context>\n\n" in text:
+            text = text.split("\n</context>\n\n", 1)[1]
+        text = text.strip()
+        if text:
+            goals = self.meta.setdefault("goals", [])
+            goals.append(text)
+            del goals[:-GOALS_KEPT]
+
+    def restore_goals(self) -> None:
+        """protect_goal: each of the person's messages the edited transcript no longer holds comes back as a note."""
+        if self.cfg.get("protect_goal") is not True:
+            return
+        sent = json.dumps(self.items, ensure_ascii=False)
+        queued = "\n".join(self.notes)
+        lost = [g for g in self.meta.get("goals") or []
+                if json.dumps(g, ensure_ascii=False)[1:-1] not in sent and g not in queued]
+        for goal in lost:
+            self.notes.append(GOAL_NOTE + goal)
+        if lost:
+            self.journal("goal_restore", count=len(lost))
+
     def append_note(self, text: str) -> None:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
         model takes one (else user text), on Chat Completions user text."""
@@ -1058,6 +1094,7 @@ class Agent:
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
         self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
+        self.restore_goals()
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
@@ -1802,6 +1839,7 @@ class Agent:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
                 self.items = [self.provider.user([{"type": "input_text", "text": task}])]
+                self.remember_goal(task)
                 self.save_transcript()
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
                          f"api={self.cfg['api_base']}")
@@ -1836,6 +1874,7 @@ class Agent:
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self.remember_goal(text)
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
                 self.save_transcript()
@@ -1875,6 +1914,7 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
+        done_refusals = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         rollback: tuple[list[dict[str, Any]], bool] | None = None
         while True:
@@ -1894,6 +1934,7 @@ class Agent:
             for text, images in self.take_pending():
                 message = self.provider.user([{"type": "input_text", "text": text}, *images])
                 self.items.append(message)
+                self.remember_goal(text)
                 if rollback is not None:  # A message arrived while the forced summary was running.
                     rollback[0].append(message)
                 self.journal("user", text=text, queued=True, images=len(images))
@@ -2066,6 +2107,18 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                retries = int(self.cfg.get("done_check_retries") or 0)
+                reason = (self.pre_done_hook(reply, interactive)
+                          if self.pre_done_hook and done_refusals < retries else None)
+                if reason:
+                    done_refusals += 1
+                    self.journal("done_check", passed=False, attempt=done_refusals, reason=reason[:2000])
+                    self.append_note(f"[harness] the person's done check did not pass "
+                                     f"({done_refusals}/{retries}), so the task is not finished. "
+                                     f"Fix what it reports, then reply again:\n{reason}")
+                    self.save_transcript()
+                    self.save_meta()
+                    continue
                 return ("replied" if interactive else "done"), reply
 
 

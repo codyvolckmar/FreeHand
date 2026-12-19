@@ -360,13 +360,30 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 | Key | Values | Default | Meaning |
 |---|---|---|---|
 | `shell_environment_policy` | object | inherit all | subprocess env policy: `inherit` (`all`/`core`/`none`), `ignore_default_excludes` (`false` scrubs `*KEY*`/`*SECRET*`/`*TOKEN*`), `exclude`, `include_only`, `set` |
-| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
+| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`, `pre_done`); non-zero `pre_bash` blocks the command, non-zero `pre_done` sends a finished turn back |
+| `done_check_retries` | integer | `3` | how often `pre_done` may send one turn back before the model's reply stands |
+| `protect_goal` | boolean | `false` | when the model's transcript edit removes one of your messages, it is put back as a harness note |
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
 
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
 hidden temporary file until it exits.
+
+**Done check.** A `pre_done` hook runs when the model ends a turn without a tool call, in the session's folder.
+A non-zero exit sends the turn back to the model with the last 4000 characters of the hook's stderr (or stdout), up
+to `done_check_retries` times; then the reply stands. Its timeout defaults to 300 seconds (at most 3600), so it can
+run a test suite. The event on stdin has `reply` and `interactive`: a check can `exit 0` for chat in the browser or
+terminal and only gate headless runs.
+
+```json
+{"hooks": {"pre_done": [{"command": "uv run pytest -q -x", "timeout_s": 900}]},
+ "protect_goal": true}
+```
+
+**Protected goal.** The model may prune its own transcript. With `protect_goal`, your messages (the task, and what
+you send later; the instructions block before the first one is not included) are remembered, up to the last 20, and
+any that an edit removes comes back as a harness note.
 
 See [Trust and permissions](usage.md#trust-and-permissions).
 

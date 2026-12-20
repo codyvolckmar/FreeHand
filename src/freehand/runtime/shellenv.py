@@ -19,8 +19,12 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
     Defaults to inherit="all" with ignore_default_excludes=True so user workflows keep working out of the box;
     setting ignore_default_excludes=False drops variables matching *KEY*, *SECRET*, *TOKEN* (case-insensitive).
     """
+    env = dict(env)
+    operator_path = env.pop("FREEHAND_OPERATOR_PATH", None)
+    if operator_path is not None:
+        env["PATH"] = operator_path
     if not isinstance(env_policy, dict) or not env_policy:
-        return dict(env)
+        return env
     inherit = str(env_policy.get("inherit") or "all").lower()
     if inherit == "none":
         out: dict[str, str] = {}

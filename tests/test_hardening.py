@@ -42,6 +42,17 @@ def test_shell_environment_policy_filtering():
     assert only == {"NORMAL_VAR": "ok"}
 
 
+def test_npm_tool_environment_preserves_operator_python_path():
+    original = {"PATH": "/uv/isolated/bin:/project/.venv/bin:/usr/bin",
+                "FREEHAND_OPERATOR_PATH": "/project/.venv/bin:/usr/bin",
+                "VIRTUAL_ENV": "/project/.venv"}
+    inherited = shellenv.filter_env(original)
+    assert inherited == {"PATH": "/project/.venv/bin:/usr/bin", "VIRTUAL_ENV": "/project/.venv"}
+    assert original["PATH"].startswith("/uv/isolated/bin:")
+    assert shellenv.filter_env(original, {"inherit": "core", "set": {"PATH": "/custom"}}) == {"PATH": "/custom"}
+    assert shellenv.filter_env(original, {"inherit": "none"}) == {}
+
+
 def test_undecided_folder_does_not_load_agents_md_or_project_skills(tmp_path, monkeypatch, capsys):
     work = tmp_path / "untrusted-repo"
     work.mkdir()

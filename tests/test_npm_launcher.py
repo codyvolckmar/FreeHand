@@ -33,7 +33,7 @@ def test_npm_launcher_provisions_uv_if_needed(tmp_path, installed):
     args = tmp_path / "args"
     calls = tmp_path / "provisioned"
     script = ('if [ "$*" = "tool run --help" ]; then echo "--isolated"; exit; fi\n'
-              'printf "%s\\n" "$FREEHAND_NPM_INSTALL" "$FREEHAND_NPM_PREFIX" "$@" > "$TEST_ARGS"\n')
+              'printf "%s\\n" "$FREEHAND_NPM_INSTALL" "$FREEHAND_NPM_PREFIX" "$FREEHAND_OPERATOR_PATH" "$@" > "$TEST_ARGS"\n')
     executable(provisioned / "uv", script)
     if installed == "compatible":
         executable(bin_dir / "uv", script)
@@ -49,7 +49,8 @@ def test_npm_launcher_provisions_uv_if_needed(tmp_path, installed):
     subprocess.run([str(command), "--model", "model with spaces"], check=True, env=env)
     assert calls.exists() == (installed != "compatible")
     assert args.read_text().splitlines() == [
-        "1", str(prefix), "tool", "run", "--isolated", "--python", "3.12",
+        "1", str(prefix), str(bin_dir) if installed == "compatible" else f"{provisioned}:{bin_dir}",
+        "tool", "run", "--isolated", "--python", "3.12",
         "--from", str(wheel), "--with", str(adapter), "python", "-m", "freehand", "--model", "model with spaces",
     ]
 

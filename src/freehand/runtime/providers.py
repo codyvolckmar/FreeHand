@@ -751,6 +751,26 @@ def _mistral_id(raw: Any, mapping: dict[str, str]) -> str:
     return cand
 
 
+def _chat_history_tool_call(call: dict[str, Any]) -> dict[str, Any]:
+    """Keep rejected, truncated arguments in the transcript but send valid JSON on the wire."""
+    fn = call.get("function")
+    if not isinstance(fn, dict):
+        return call
+    raw = fn.get("arguments")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, dict):
+            encoded = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+            if isinstance(raw, str):
+                return call
+        else:
+            encoded = "{}"
+    except (ValueError, TypeError):
+        encoded = "{}"
+    # The paired tool result explains the rejection; the call here is only historical.
+    return {**call, "function": {**fn, "arguments": encoded}}
+
+
 def _merge_stream_list(acc: list[dict[str, Any]], incoming: Any) -> None:
     """Accumulate streamed indexed dicts (such as OpenRouter `reasoning_details`)."""
     if not isinstance(incoming, list):
@@ -923,8 +943,10 @@ class Chat:
                     m["content"] = ""       # several OpenAI-compatible gateways reject null assistant content
                 if send_reasoning and fill_empty and m.get("tool_calls") and "reasoning_content" not in m:
                     m["reasoning_content"] = str(m.get("reasoning") or "")
-                if mistral and m.get("tool_calls"):
-                    m["tool_calls"] = [{**tc, "id": _mistral_id(tc.get("id"), id_map)} for tc in m["tool_calls"]]
+                if m.get("tool_calls"):
+                    m["tool_calls"] = [_chat_history_tool_call(tc) for tc in m["tool_calls"]]
+                    if mistral:
+                        m["tool_calls"] = [{**tc, "id": _mistral_id(tc.get("id"), id_map)} for tc in m["tool_calls"]]
                 messages.append(m)
             elif role == "tool" and mistral:
                 messages.append({**it, "tool_call_id": _mistral_id(it.get("tool_call_id"), id_map)})

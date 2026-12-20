@@ -352,6 +352,31 @@ def test_chat_loop_streams_tool_calls_and_keeps_reasoning_out_of_requests(tmp_pa
     assert m["status"] == "done" and m["cached_tokens"] == 1600 and m["reasoning_tokens"] == 10
 
 
+def test_chat_recovers_from_truncated_tool_arguments(tmp_path):
+    marker = tmp_path / "unexpected-execution"
+    partial = json.dumps({"command": f"touch '{marker}'"})[:-2]
+    extra = {"function": {"name": "bash", "arguments": partial}}
+    srv = FakeChat([{"tool_calls": [("bash", {}, extra)], "finish_reason": "length"},
+                    {"tool_calls": [("bash", {"command": "echo recovered"})]},
+                    {"content": "Recovered."}])
+    try:
+        h = chat_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+
+    messages = srv.requests[1]["messages"]
+    call = next(m["tool_calls"][0] for m in messages if m.get("tool_calls"))
+    result = next(m for m in messages if m.get("role") == "tool")
+    assert call["function"]["arguments"] == "{}"
+    assert result["tool_call_id"] == call["id"]
+    assert "arguments are not valid JSON" in result["content"]
+    stored = next(m["tool_calls"][0] for m in transcript(h) if m.get("tool_calls"))
+    assert stored["function"]["arguments"] == partial
+    assert not marker.exists()
+    assert meta(h)["finish_summary"] == "Recovered."
+
+
 def test_chat_service_that_ignores_stream_still_works(tmp_path):
     srv = FakeChat([("json", {"content": "json ok"})])
     try:

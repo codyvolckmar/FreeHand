@@ -163,7 +163,8 @@ class FakeChat(_Server):
                      "function": {"name": name, "arguments": raw[:5]}, **extra}]}}]})
                 chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": [
                     {"index": n, "function": {"arguments": raw[5:]}}]}}]})
-            chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if entry.get("tool_calls") else "stop"}]})
+            finish = entry.get("finish_reason", "tool_calls" if entry.get("tool_calls") else "stop")
+            chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
             chunks.append({"choices": [], "usage": u, "model": body["model"]})
             _sse(handler, [(None, c) for c in chunks] + [(None, "[DONE]")])
 

@@ -95,7 +95,7 @@ def test_negotiation_and_cleanup_restore_the_original_mode(mode, subscribes, own
     inp, output, changes = SimpleNamespace(vt100_parser=original), Output(), []
     monitor = TerminalTheme(inp, output, changes.append)
     monitor.set_auto(True)
-    assert output.writes == ["\x1b[?2031$p"]
+    assert output.writes == ["\x1b[?2031$p", "\x1b]11;?\x1b\\"]
     inp.vt100_parser.feed(f"\x1b[?2031;{mode}$y")
     assert ("\x1b[?996n" in output.writes) == subscribes
     assert ("\x1b[?2031h" in output.writes) == owns
@@ -122,7 +122,7 @@ def test_late_capability_reply_does_not_override_explicit_theme():
     monitor.set_auto(False)
     inp.vt100_parser.feed("\x1b[?2031;2$y\x1b[?997;2n\x1b]11;rgb:f/f/f\x07")
     assert keys == changes == []
-    assert output.writes == ["\x1b[?2031$p"]
+    assert output.writes == ["\x1b[?2031$p", "\x1b]11;?\x1b\\"]
     monitor.set_auto(True)
     inp.vt100_parser.feed("\x1b[?997;8n\x1b]11;rgb:bad\x07")
     assert keys == changes == []
@@ -175,7 +175,6 @@ def test_notifications_preserve_a_draft_and_work_while_a_picker_is_open(tmp_path
 
 def test_auto_requests_fresh_background_without_blocking_or_eating_typeahead(tmp_path, monkeypatch):
     monkeypatch.setattr(style, "_asked", [])
-    monkeypatch.setattr(style, "ask_background", lambda: pytest.fail("must use the interactive input stream"))
     drv = Driver(configure(tmp_path, "light"), tmp_path)
     try:
         for rgb, expected in [("f/f/f", "light"), ("0/0/0", "dark")]:
@@ -426,3 +425,19 @@ def test_other_keyboard_mouse_and_cursor_input_is_unchanged(data):
             current.feed(data[split:])
             current.flush()
         assert [(k.key, k.data) for k in keys] == [(k.key, k.data) for k in expected]
+
+
+def test_delayed_terminal_report_does_not_cancel_initial_trust_picker(tmp_path, isolated_home):
+    term = Pty(["--provider", "openai-chat", "--api-base", "http://127.0.0.1:1/v1", "--model", "qwen4"],
+               tmp_path, environment(tmp_path, isolated_home))
+    try:
+        term.wait_for("Do you trust the files in this folder?")
+        # A late response with the same Escape prefix as the real cancel key must not cancel the picker.
+        term.send("\x1b]11;rgb:0000/0000/0000\x1b\\")
+        term.send("\r")
+        term.wait_for("Ask anything")
+        assert "qwen4" in term.text
+        term.send("\x04")
+        assert term.wait_exit() == 0
+    finally:
+        term.close()

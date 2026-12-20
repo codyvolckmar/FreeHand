@@ -2895,8 +2895,9 @@ class Interactive:
                     self.apply_theme(arg)
                 session.save_setting("theme", arg)
                 if self.terminal_theme:
+                    already_auto = self.terminal_theme.auto
                     self.terminal_theme.set_auto(arg == "auto")
-                    if arg == "auto":
+                    if arg == "auto" and already_auto:
                         self.terminal_theme.refresh()
             elif arg:
                 self.say(f"/theme takes one of: {', '.join(names)}", "err")

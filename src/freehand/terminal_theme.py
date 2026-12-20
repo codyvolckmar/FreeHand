@@ -87,6 +87,9 @@ class TerminalTheme:
                 self.write("\x1b[?2031$p")
             else:
                 self.subscribe()
+            # Query only after the report parser owns the live input stream. A slow terminal
+            # response must never arrive at a pre-session picker as an Escape keystroke.
+            self.refresh()
         elif self.owns_mode:
             self.write("\x1b[?2031l")
             self.owns_mode = False

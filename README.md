@@ -15,7 +15,8 @@ that supports tools.
 [Install Ollama](https://ollama.com/download) · [Ollama models](https://ollama.com/search?c=tools)
 
 On first launch, choose whether to trust the folder, then select an Ollama model. Freehand remembers your choice
-for new sessions. Use `/model` or Alt+P to switch models.
+for new sessions. Use `/model` or Alt+P to switch models. A running Qwen4 Hyperdrive installation is detected
+automatically. Use `freehand login hyperdrive` to select it when another connection is already configured.
 
 <p align="center">
   <picture>

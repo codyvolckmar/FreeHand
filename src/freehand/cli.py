@@ -264,6 +264,16 @@ def login_copilot(args: argparse.Namespace) -> int:
 
 def cmd_login(args: argparse.Namespace) -> int:
     from freehand import session
+    if args.service == "hyperdrive" and not args.key_env:
+        from freehand import local_services
+        try:
+            connection = local_services.register_hyperdrive(make_default=True)
+        except (ValueError, OSError) as exc:
+            print(f"Could not connect to Hyperdrive: {exc}", file=sys.stderr)
+            return 1
+        print(f"New sessions use Qwen4 Hyperdrive: {connection['model']} at {connection['api_base']} "
+              f"({connection['context_window']:,} tokens).")
+        return 0
     if args.service == "ollama" and not args.key_env:
         session.set_default_provider(providers.CHAT, session.service_settings("ollama"))
         print("New sessions use Ollama. Run `freehand` to start a session.")
@@ -361,10 +371,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
     settings = session.with_default_connection(session.load_settings())
     ollama = session.uses_ollama(settings)
-    print(f"Provider of new sessions: {'Ollama' if ollama else settings.get('provider') or providers.RESPONSES}"
+    name = "Ollama" if ollama else settings.get("provider") or providers.RESPONSES
+    if settings.get("active_connection") == "qwen4-hyperdrive":
+        name = "Qwen4 Hyperdrive"
+        print(f"Local model: {settings.get('model')} at {settings.get('api_base')}")
+    print(f"Provider of new sessions: {name}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready or ollama else 1
+    return 0 if signed_in or found or copilot_ready or ollama or settings.get("auth") == "none" else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -714,6 +728,7 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         print(f"Forked {before} into {d.name}.", file=sys.stderr)
     if d is None:
         if session.trust(cwd) is None and ask_trust(cwd) is None:
+            print("Freehand startup canceled at the folder-trust prompt.", file=sys.stderr)
             return 0
         d = session.create(cwd, interactive=True, overrides=overrides)
         config_path = d / "config.json"
@@ -1460,14 +1475,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base). With no configured connection, Freehand uses local Ollama.")
+                             "(--api-base). Freehand discovers a running Qwen4 Hyperdrive service; otherwise the default is local Ollama.")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
     agents_parser(sub.add_parser("agents", help="delegate work and exchange messages with local agents"))
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "ollama", *KEY_SERVICES,
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "ollama", "hyperdrive", *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
                    help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
                         "vertex and vertex-claude use the Google Cloud sign-in; ollama switches to the local server")
@@ -1607,6 +1622,10 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+    if (args.command in (None, "models", "status", "web", "acp") and
+            not any(getattr(args, key, None) for key in ("provider", "api_base", "sync"))):
+        from freehand.local_services import refresh_local_services
+        refresh_local_services()
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()

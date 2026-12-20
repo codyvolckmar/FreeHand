@@ -96,10 +96,17 @@ def redraw_questions() -> None:
 
 
 def run_question(app: Application[Any], **kwargs: Any) -> Any:
+    from freehand.terminal_theme import ColorParser, TerminalTheme
+    # Standalone pickers also receive delayed terminal reports, before a session exists.
+    monitor = None
+    if not isinstance(getattr(app.input, "vt100_parser", None), ColorParser):
+        monitor = TerminalTheme(app.input, app.output, lambda _: None)
     _questions.append(app)
     try:
         return app.run(**kwargs)
     finally:
+        if monitor is not None:
+            monitor.close()
         if app in _questions:
             _questions.remove(app)
 

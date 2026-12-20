@@ -13,7 +13,8 @@ freehand
 ```
 
 Choose an installed model on the first run. Freehand remembers it for new sessions. Use `/model` to switch or
-`freehand models` to list models from the terminal.
+`freehand models` to list models from the terminal. A running Qwen4 Hyperdrive installation is detected and
+registered automatically; `freehand login hyperdrive` makes it the default connection.
 
 The package includes the on-demand `local-browser` skill. Configure it with `freehand mcp browser` to use
 installed Playwright for browser control and site search. Add a keyed MCP endpoint from the Freehand prompt box

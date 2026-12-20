@@ -236,3 +236,11 @@ def test_update_continues_a_goal_from_the_saved_tool_result(tmp_path, registry, 
         if drv is not None:
             drv.quit()
         model.close()
+
+
+def test_update_targets_the_launchers_actual_npm_prefix(monkeypatch, tmp_path):
+    prefix = tmp_path / "user npm"
+    monkeypatch.setenv("FREEHAND_NPM_PREFIX", str(prefix))
+    assert selfupdate.install_command("9.8.7") == [
+        "npm", "install", "-g", "--prefix", str(prefix), "freehand-local@9.8.7",
+    ]

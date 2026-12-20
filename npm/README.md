@@ -1,9 +1,9 @@
 # freehand-local
 
 Freehand is a coding agent CLI for Linux and macOS. This package bundles the Python application and uses uv to
-run it. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+run it. Missing uv, Python 3.12, and Python package dependencies are installed automatically on first launch.
 
-Install the package with `uv` on your PATH and Ollama running with at least one model installed.
+Install with Node.js 18 or later and npm. For the default Ollama provider, start Ollama with a model installed.
 [Install Ollama](https://ollama.com/)
 
 ```sh

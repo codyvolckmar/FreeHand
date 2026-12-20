@@ -8,9 +8,10 @@ cd your/project
 freehand
 ```
 
-Use macOS, Linux, or WSL2 with Node.js, npm, and `uv` on your PATH. Start Ollama with at least one model installed.
+Use macOS, Linux, or WSL2 with Node.js 18 or later and npm. Freehand automatically installs missing uv and Python
+dependencies on first launch. Start Ollama with at least one model installed.
 Run `ollama list` to see installed models or `ollama pull MODEL` to add one. For coding tasks, choose a model
-that supports tools. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) ·
+that supports tools.
 [Install Ollama](https://ollama.com/download) · [Ollama models](https://ollama.com/search?c=tools)
 
 On first launch, choose whether to trust the folder, then select an Ollama model. Freehand remembers your choice
@@ -34,8 +35,8 @@ interrupt a turn, resume a session, or open the same conversation in a browser.
 
 ## Install
 
-The `freehand-local` npm package includes the Freehand Python wheel. On first launch, `uv` prepares its Python
-3.12 environment. Sessions check npm once a day and install a newer release for the next launch
+The `freehand-local` npm package includes the Freehand Python wheel. On first launch, it provisions uv if needed
+and uv prepares its Python 3.12 environment. Sessions check npm once a day and install a newer release for the next launch
 (`"auto_update": false` in `config.json` turns that off); `/update` or `freehand update` installs one now. Native Windows support is coming soon.
 
 To install from this checkout, run `uv tool install --reinstall .` in the repository root.

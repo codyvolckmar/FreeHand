@@ -11,10 +11,21 @@ while [ -L "$launcher" ]; do
     esac
 done
 package_dir=$(CDPATH='' cd "$(dirname "$launcher")" && pwd)
+# Updates must target the same npm prefix, including user-local global installs.
+unset FREEHAND_NPM_PREFIX
+case "$package_dir" in
+    */lib/node_modules/freehand-local)
+        FREEHAND_NPM_PREFIX=${package_dir%/lib/node_modules/freehand-local}
+        export FREEHAND_NPM_PREFIX
+        ;;
+esac
 
-if ! command -v uv >/dev/null 2>&1; then
-    echo 'Freehand needs uv. Install it from https://docs.astral.sh/uv/getting-started/installation/.' >&2
-    exit 127
+# Global npm installs can be owned by root; runtime dependencies belong to the invoking user.
+uv_path=$(command -v uv || true)
+if [ -z "$uv_path" ] || ! "$uv_path" tool run --help 2>/dev/null | grep -q -- "--isolated"; then
+    uv_path=$(node "$package_dir/provision-uv.js")
+    PATH="$(dirname "$uv_path"):$PATH"
+    export PATH
 fi
 
 for wheel in "$package_dir"/freehand_ai-*.whl; do
@@ -22,8 +33,8 @@ for wheel in "$package_dir"/freehand_ai-*.whl; do
         for adapter in "$package_dir"/neural_commits_bridge-*.whl; do
             if [ -f "$adapter" ]; then
                 # Resolve the two pinned wheels together on the first launch.
-                FREEHAND_NPM_INSTALL=1 exec uv tool run --isolated --python 3.12 \
-                    --from "$wheel" --with "$adapter" freehand "$@"
+                FREEHAND_NPM_INSTALL=1 exec "$uv_path" tool run --isolated --python 3.12 \
+                    --from "$wheel" --with "$adapter" python -m freehand "$@"
             fi
         done
         echo 'The bundled memory adapter is missing. Reinstall freehand-local.' >&2

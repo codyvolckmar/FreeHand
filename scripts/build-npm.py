@@ -35,9 +35,10 @@ def main() -> None:
         manifest = {"name": "freehand-local", "version": wheel.name.split("-")[1], "license": "MIT",
                     "description": "Freehand coding agent with Ollama as the default",
                     "bin": {"freehand": "freehand"}, "os": ["darwin", "linux"],
-                    "files": ["freehand", wheel.name, adapter.name, "THIRD_PARTY_NOTICES.md"]}
+                    "engines": {"node": ">=18"}, "dependencies": {"tar": "7.5.24"},
+                    "files": ["freehand", "provision-uv.js", wheel.name, adapter.name, "THIRD_PARTY_NOTICES.md"]}
         (package / "package.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        for filename in ("freehand", "README.md"):
+        for filename in ("freehand", "provision-uv.js", "README.md"):
             shutil.copy2(root / "npm" / filename, package / filename)
         for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             shutil.copy2(root / filename, package / filename)

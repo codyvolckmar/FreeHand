@@ -70,7 +70,11 @@ def write_state(**values: object) -> None:
 
 
 def install_command(version: str) -> list[str]:
-    return ["npm", "install", "-g", f"{PACKAGE}@{version}"]
+    command = ["npm", "install", "-g"]
+    prefix = os.environ.get("FREEHAND_NPM_PREFIX")
+    if prefix:
+        command += ["--prefix", prefix]
+    return command + [f"{PACKAGE}@{version}"]
 
 
 def install(version: str, timeout: float = 600) -> tuple[bool, str]:
@@ -109,7 +113,9 @@ def update_for_restart() -> tuple[Path | None, str]:
     if rc or not isinstance(installed, str) or not newer(installed):
         return None, message
     try:
-        prefix = subprocess.check_output(["npm", "prefix", "-g"], text=True, timeout=10).strip()
+        prefix = os.environ.get("FREEHAND_NPM_PREFIX")
+        if not prefix:
+            prefix = subprocess.check_output(["npm", "prefix", "-g"], text=True, timeout=10).strip()
         if not prefix or not Path(prefix).is_absolute():
             raise ValueError("npm did not return its installation prefix")
         launcher = Path(prefix) / "bin" / "freehand"

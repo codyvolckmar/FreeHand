@@ -20,6 +20,9 @@ With a compatible llama-server and Ollama GPU negotiator, local GGUF models auto
 speculative decoding when a GPU scope is available. Set `FREEHAND_LOCAL_INFERENCE=ollama` to use regular Ollama.
 [Local acceleration settings](https://github.com/robit-man/FreeHand/blob/main/docs/config.md#local-inference-acceleration)
 
+Run `/telegram` to pair a Telegram bot with your active session, stream model thinking and tool output, and send
+prompts or commands from your phone. [Telegram setup](https://github.com/robit-man/FreeHand/blob/main/docs/usage.md#telegram)
+
 The package includes the on-demand `local-browser` skill. Configure it with `freehand mcp browser` to use
 installed Playwright for browser control and site search. Add a keyed MCP endpoint from the Freehand prompt box
 with `/mcp add {"name":"docs","url":"https://docs.example/mcp","key":"your-key"}`.

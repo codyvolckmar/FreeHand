@@ -5,6 +5,8 @@ import contextlib
 import hashlib
 import http.client
 import json
+import math
+import re
 import os
 from pathlib import Path
 import shlex
@@ -42,8 +44,9 @@ def server_binary() -> str | None:
     return shutil.which("llama-server") or shutil.which(str(cached))
 
 
-def local_json(port: int, path: str, body: dict | None = None, *, expected: type = dict) -> Any:
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+def local_json(port: int, path: str, body: dict | None = None, *, expected: type = dict,
+               timeout: float = 3) -> Any:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("POST" if body is not None else "GET", path,
                            body=json.dumps(body) if body is not None else None,
@@ -161,6 +164,25 @@ def managed_copies(status: dict, model: str) -> list[dict]:
             if lane.get("model") and tagged(lane["model"]) == tagged(model)]
 
 
+def retire_idle_managed_copy(agent: Any, status: dict, model: str) -> None:
+    """Transfer a selected idle Ollama model through its brokered unload API before loading the fast copy."""
+    copies = managed_copies(status, model)
+    if not copies:
+        return
+    if any(lane.get("in_flight") for lane in copies):
+        raise Unavailable("Ollama is currently serving the selected model")
+    report(agent, "Transferring the idle managed Ollama model to the accelerated backend.")
+    agent._check_cancel()
+    # Ollama's public broker retires its runner through the guarded lifecycle. An explicit unload does not
+    # remove the model or change its cache policy; a later regular inference request can reload it.
+    local_json(11434, "/api/generate", {"model": model, "keep_alive": 0, "stream": False}, timeout=30)
+    deadline = time.monotonic() + 30
+    while managed_copies(broker_status(), model):
+        if time.monotonic() >= deadline:
+            raise Unavailable("Ollama did not retire the idle model copy")
+        agent._sleep(0.5)
+
+
 def report(agent: Any, message: str, *, warning: bool = False) -> None:
     agent.log(message)
     observer = getattr(agent, "observe", None)
@@ -225,6 +247,99 @@ def gpu_scope(data: dict, files: list[Path], info: dict, context: int) -> list[s
     if not scope or capacity < weights:
         raise Unavailable("there is no available GPU scope for the model weights")
     return scope
+
+
+def fit_binary(binary: str) -> str | None:
+    configured = os.environ.get("FREEHAND_LLAMA_FIT_PARAMS")
+    if configured:
+        return shutil.which(os.path.expanduser(configured))
+    return shutil.which(str(Path(binary).with_name("llama-fit-params"))) or shutil.which("llama-fit-params")
+
+
+def shared_plan(discovered: dict, status: dict, model: str, weights: Path,
+                info: dict, context: int) -> tuple[list[str], int] | None:
+    """Select a positive single-GPU budget using outstanding promises. The broker makes admission final."""
+    if (discovered.get("inference_hold") or {}).get("active") or (discovered.get("gpu_health") or {}).get(
+            "admission_blocked"):
+        raise Unavailable("the GPU broker is withholding CUDA admission")
+    sharing = (discovered.get("lease_policy") or {}).get("sharing") or {}
+    if not sharing.get("single_gpu"):
+        return None
+    copies = managed_copies(status, model)
+    if any(lane.get("in_flight") for lane in copies):
+        raise Unavailable("Ollama is currently serving the selected model")
+    requested = {gpu.strip() for gpu in os.environ.get("FREEHAND_LLAMA_GPU_UUIDS", "").split(",") if gpu.strip()}
+    if len(requested) > 1:
+        return None
+    reserve = int((discovered.get("parallel_pool") or {}).get("vram_reserve_mib") or 8192)
+    quarantine = set(discovered.get("unregistered_gpu_quarantine") or [])
+    leases = discovered.get("active_leases") or []
+    model_mib = math.ceil(weights.stat().st_size / 1048576)
+    arch = info.get("general.architecture", "")
+    dimensions = [info.get(f"{arch}.{key}") for key in ("block_count", "attention.head_count_kv",
+                                                        "attention.key_length", "attention.value_length")]
+    # The metadata gives an upper estimate for hybrid attention models. An actual fit probe inside a lease
+    # decides how much context fits; the budget may be larger than the observed allocation.
+    layers, heads, dim_k, dim_v = dimensions
+    kv = (math.ceil(layers * heads * (dim_k + dim_v) * context * 1.0625 / 1048576)
+          if all(type(value) is int and value > 0 for value in dimensions) else 0)
+    estimate = model_mib + kv + 8192
+    candidates = []
+    for gpu in discovered.get("gpus") or []:
+        uuid = gpu.get("uuid")
+        if (uuid not in (discovered.get("selected_gpu_ids") or []) or uuid in quarantine
+                or requested and uuid not in requested):
+            continue
+        peers = [lease for lease in leases if not lease.get("gpu_uuids") or uuid in lease["gpu_uuids"]]
+        if not peers or any(len(lease.get("gpu_uuids") or []) != 1 or lease.get("exclusive")
+                            or lease.get("state") == "revoking" or not lease.get("requested_mib") for lease in peers):
+            continue
+        promised = sum(max(int(lease.get("committed_mib") or 0), int(lease.get("requested_mib") or 0))
+                       for lease in peers)
+        budget = min(int(gpu["total_mib"]) - reserve - promised, estimate)
+        if budget >= model_mib + 4096:
+            candidates.append((budget, uuid))
+    if candidates:
+        budget, uuid = max(candidates)
+        return [uuid], budget
+    return None
+
+
+def fit_memory(fit: str, args: list[str], context: int) -> tuple[int, int, int]:
+    """Measure the weight, KV and graph allocation on the already-reserved CUDA device."""
+    probe = [fit, "--fit-print", "on", "-c", str(context)]
+    for flag in ("-m", "--device", "-ngl", "--split-mode", "-fa", "-np", "-b", "-ub", "-ctk", "-ctv",
+                 "--lazy-mode"):
+        value = argument(args, flag)
+        if value is not None:
+            probe.extend([flag, value])
+    result = subprocess.run(probe, capture_output=True, text=True, timeout=35, check=True)
+    rows = re.findall(r"^CUDA0\s+(\d+)\s+(\d+)\s+(\d+)\s*$", result.stdout, re.M)
+    if len(rows) != 1:
+        raise Unavailable("llama-fit-params did not report the reserved CUDA device's memory breakdown")
+    return tuple(map(int, rows[0]))
+
+
+def shared_worker(budget: int, native_context: int, fit: str, args: list[str]) -> None:
+    """Run *inside* the foreground broker lease. Pin a measured fixed context before any weights are loaded."""
+    margin = 4096  # CUDA runtime, speculative output, graph variability and rounding beyond the fit report.
+    context = int(argument(args, "-c") or 0) or native_context
+    minimum = min(context, 4096)
+    for _ in range(5):
+        weights, kv, compute = fit_memory(fit, args, context)
+        projected = weights + kv + compute + margin
+        if projected <= budget:
+            args[args.index("-c") + 1] = str(context)
+            args[args.index("--fit") + 1] = "off"
+            print(f"Shared GPU fit: {projected} MiB including margin / {budget} MiB reserved, {context} context",
+                  flush=True)
+            os.execv(args[0], args)
+        remaining = budget - margin - weights - compute
+        if not kv or remaining <= 0 or context == minimum:
+            break
+        adjusted = min(context - 256, context * remaining // kv)
+        context = max(minimum, adjusted // 256 * 256)
+    raise Unavailable("The model's measured GPU allocation exceeds the shared VRAM reservation")
 
 
 def server_help(binary: str) -> str:
@@ -366,10 +481,24 @@ def accelerated(agent: Any) -> Iterator[None]:
                 requested = requested if type(requested) is int and requested > 0 else 0
                 if requested and trained:
                     requested = min(requested, trained)
-                scope = gpu_scope(discovered, files, info, requested or trained or 8192)
-                for lane in managed_copies(status, model):
-                    if lane.get("in_flight") or not set(lane.get("gpu_uuids") or []) <= set(scope):
-                        raise Unavailable("Ollama already has the selected model on another or active GPU scope")
+                fit = fit_binary(binary)
+                plan = shared_plan(discovered, status, model, files[0], info,
+                                   requested or trained or 8192) if fit else None
+                if plan:
+                    scope, budget = plan
+                else:
+                    scope, budget = gpu_scope(discovered, files, info, requested or trained or 8192), 0
+                if managed_copies(status, model):
+                    retire_idle_managed_copy(agent, status, model)
+                    # Discovery is refreshed after the broker retires the selected model. Other lease holders
+                    # may have changed while that transition was pending.
+                    discovered, status = discovery(), broker_status()
+                    plan = shared_plan(discovered, status, model, files[0], info,
+                                       requested or trained or 8192) if fit else None
+                    if plan:
+                        scope, budget = plan
+                    else:
+                        scope, budget = gpu_scope(discovered, files, info, requested or trained or 8192), 0
                 # A request for the full native window can use llama.cpp's automatic memory fit.
                 context = 0 if requested == trained else requested
                 with socket.socket() as sock:
@@ -379,13 +508,24 @@ def accelerated(agent: Any) -> Iterator[None]:
                 url = f"http://127.0.0.1:{port}"
                 ready = shlex.join([sys.executable, "-c", "import urllib.request; "
                                     f"urllib.request.urlopen('{url}/health', timeout=2).close()"])
-                command = ["docker", "gpu", "run", "--owner", owner, "--exclusive", "--justification",
+                command = ["docker", "gpu", "run", "--owner", owner, "--justification",
                            f"Freehand local inference ({model})", "--expected-duration", "1800",
                            "--ready-timeout", "180", "--ready-command", ready]
+                command.extend(["--vram-mib", str(budget)] if budget else ["--exclusive"])
                 for gpu in scope:
                     command.extend(["--gpu", gpu])
-                command.extend(["--", *launch_args(binary, help_text, files, model, context, port, scope)])
-                report(agent, f"Starting accelerated local inference for {model}.")
+                args = launch_args(binary, help_text, files, model, context, port, scope)
+                if budget:
+                    # Keep a multimodal projector on the CPU in shared mode, outside the GPU graph's measured budget.
+                    if len(files) == 2:
+                        if "--no-mmproj-offload" not in help_text:
+                            raise Unavailable("Shared multimodal loading requires CPU projector support")
+                        args.append("--no-mmproj-offload")
+                    args = [sys.executable, "-m", "freehand.local_inference", "--shared-worker", str(budget),
+                            str(trained or requested or 8192), fit, "--", *args]
+                command.extend(["--", *args])
+                allocation = f" ({budget:,} MiB shared GPU reservation)" if budget else ""
+                report(agent, f"Starting accelerated local inference for {model}{allocation}.")
                 with (agent.log_dir / "local-inference.log").open("ab") as log:
                     process = subprocess.Popen([sys.executable, "-m", "freehand.local_inference", *command],
                                                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
@@ -442,4 +582,10 @@ def accelerated(agent: Any) -> Iterator[None]:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--shared-worker"]:
+        try:
+            shared_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[6:])
+        except (Unavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"Shared GPU preflight: {exc}", file=sys.stderr)
+            sys.exit(1)
     sys.exit(supervise(sys.argv[1:]))

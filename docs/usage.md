@@ -113,6 +113,7 @@ sharing.
 | `/mouse` | leave selection and scrolling to the terminal, or take them back (`mouse` in config) |
 | `/update` | install the newest `freehand-local` from npm and restart this session |
 | `/update off` / `on` | turn background installation off or on (`auto_update` in config) |
+| `/telegram` | pair a Telegram bot with this session, or manage the existing connection |
 | `/export` | save the session as a self-contained web page |
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/goal OBJECTIVE` | continue working toward an outcome in this terminal session |
@@ -134,6 +135,36 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
+
+### Telegram
+
+Use `/telegram` from the terminal session you want to control remotely.
+
+1. In Telegram, open [BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts.
+2. Paste the new bot's API token into Freehand's hidden token prompt.
+3. Open the bot link Freehand displays and press Start, or send the displayed one-time code to the bot in a
+   private chat within ten minutes. The first account to confirm becomes the session's Telegram admin.
+
+Send prompts from Telegram and receive live thinking, responses, tool calls, running output and results as they
+arrive. Telegram rich messages support Markdown headings, lists, tables, links and fenced code. Older Bot API
+versions use formatted messages and live edits. Photos with captions can be sent to the session. Telegram prompts
+appear in the terminal with a blue Telegram marker, and prompts received during an active turn are queued.
+Send `/help` for commands, `/status` to inspect the session or `/stop` to interrupt a turn. Commands that use a
+terminal picker accept arguments where available, such as `/model NAME`, `/effort high` and `/thinking full`.
+Credential setup and session switching are available in the paired terminal.
+
+Each bot is bound to a single saved session and its working folder. Create a separate bot for each project you
+want to control. The connection resumes automatically with `freehand -c` or `freehand --resume ID` while that
+terminal session is running. The paired admin has the same tool access and filesystem permissions as the
+terminal's session. Pair only a Telegram account you trust with that access. Bot tokens are stored privately
+in `~/.freehand/telegram/bindings.json`.
+
+| Command | What it does |
+|---|---|
+| `/telegram status` | inspect the linked bot and connection state |
+| `/telegram reconnect` | reconnect the saved pairing from the terminal |
+| `/telegram reset` | revoke the paired admin and issue a new confirmation code from the terminal |
+| `/telegram release` | remove the pairing and disconnect the bot, from either interface |
 
 ### Goals
 

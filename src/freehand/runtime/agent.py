@@ -70,7 +70,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.27"
+VERSION = "0.1.28"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -794,7 +794,7 @@ class Agent:
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
-        self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
+        self._inbox: list[tuple[str, list[dict[str, Any]], str | None]] = []  # message, images, display source
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
@@ -891,43 +891,52 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
-    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
+    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None,
+                      *, source: str | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:
-            self._inbox.append((text, list(images or [])))
-            # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if not any(parts for _, parts in self._inbox) else None
+            self._inbox.append((text, list(images or []), source))
+            # Do not let a later text steer overtake an image or a remote message waiting for the next call.
+            steer = self._steer if not any(parts or origin for _, parts, origin in self._inbox) else None
         if steer is not None:
             steer(text)
 
     def steered(self, texts: list[str]) -> None:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
+        delivered = []
         with self._inbox_lock:
             for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
-        for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
-            self.observe("delivered", text=text, steered=True)
+                index = next((i for i, (queued, parts, _) in enumerate(self._inbox) if queued == text and not parts),
+                             None)
+                source = self._inbox.pop(index)[2] if index is not None else None
+                delivered.append((text, source))
+        for text, source in delivered:
+            origin = {"source": source} if source else {}
+            self.journal("user", text=text, queued=True, steered=True, **origin)
+            self.observe("delivered", text=text, steered=True, **origin)
 
     def unqueue(self, text: str) -> bool:
         """Take back the latest matching message, unless the live transport may already have it."""
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
-                queued, images = self._inbox[i]
+                queued, images, source = self._inbox[i]
                 if queued == text:
-                    if self._steer is not None and not images:
+                    if self._steer is not None and not images and not source:
                         return False
                     del self._inbox[i]
                     return True
             return False
 
-    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
-        """Take queued messages with their image parts, in delivery order."""
+    def take_pending_with_source(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]], str | None]]:
+        """Take queued messages, images and display origins in delivery order."""
         with self._inbox_lock:
             taken = self._inbox[:limit]
             del self._inbox[:limit]
             return taken
+
+    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
+        """Take queued messages with their image parts, in delivery order."""
+        return [(text, images) for text, images, _ in self.take_pending_with_source(limit)]
 
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
@@ -1739,7 +1748,7 @@ class Agent:
         self.save_transcript()
 
     def submit(self, text: str | None, images: list[dict[str, Any]] | None = None,
-               clear_cancel: bool = True) -> tuple[str, str]:
+               clear_cancel: bool = True, *, source: str | None = None) -> tuple[str, str]:
         """Run a turn for a new message, or continue a saved update checkpoint when text is None."""
         with self._session_lock():
             if clear_cancel:
@@ -1753,7 +1762,7 @@ class Agent:
             self.flush_notes()
             if text is not None:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-                self.journal("user", text=text, images=len(images or []))
+                self.journal("user", text=text, images=len(images or []), **({"source": source} if source else {}))
             self.meta["status"] = "running"
             self.save_transcript()
             status, summary = self.run_turn(interactive=True, checkpoint=checkpoint if text is None else None)
@@ -1805,10 +1814,11 @@ class Agent:
             self.load_transcript_if_edited()
             self.flush_notes()
             self.deliver_agent_mail()
-            for text, images in self.take_pending():
+            for text, images, source in self.take_pending_with_source():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
+                origin = {"source": source} if source else {}
+                self.journal("user", text=text, queued=True, images=len(images), **origin)
+                self.observe("delivered", text=text, images=images, **origin)
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()

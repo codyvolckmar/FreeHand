@@ -810,8 +810,8 @@ class InputArea:
                 time.sleep(0.1)
 
     # ---- state ------------------------------------------------------------------------------------------------- #
-    def read(self, prefill: str = "") -> str:
-        self.buffer.reset(Document(prefill, len(prefill)))
+    def read(self, prefill: str | Document = "") -> str:
+        self.buffer.reset(prefill if isinstance(prefill, Document) else Document(prefill, len(prefill)))
         self.menu_closed, self.help = False, False
         self._text_changed()
         if self.finding:

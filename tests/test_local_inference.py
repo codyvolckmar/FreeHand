@@ -269,10 +269,63 @@ def test_matching_leased_server_is_reused_with_its_alias(launch, monkeypatch):
     assert not commands and not stopped and agent.cfg is original
 
 
-def test_managed_ollama_copy_on_other_scope_prevents_second_load(launch, monkeypatch):
+def test_busy_managed_ollama_copy_prevents_second_load(launch, monkeypatch):
     agent, original, commands, stopped, _ = launch
     monkeypatch.setattr(fast, "broker_status", lambda: {"foreign_gpu_processes": {}, "parallel_pool": {"lanes": [
-        {"model": original["model"], "gpu_uuids": [GPU_B], "in_flight": 0}]}})
+        {"model": original["model"], "gpu_uuids": [GPU_B], "in_flight": 1}]}})
     with fast.accelerated(agent):
         assert agent.cfg is original
     assert not commands and not stopped
+
+
+def test_idle_managed_copy_is_retired_through_ollama_before_launch(monkeypatch):
+    agent = SimpleNamespace(log=lambda text: None, _check_cancel=lambda: None, _sleep=lambda seconds: None)
+    lane = {"model": "test:latest", "gpu_uuids": [GPU_A], "in_flight": 0}
+    status = {"parallel_pool": {"lanes": [lane]}}
+    requests = []
+    def request(port, path, body, **kwargs):
+        requests.append((port, path, body))
+        status["parallel_pool"]["lanes"].clear()
+        return {}
+    monkeypatch.setattr(fast, "local_json", request)
+    monkeypatch.setattr(fast, "broker_status", lambda: status)
+    fast.retire_idle_managed_copy(agent, status, "test")
+    assert requests == [(11434, "/api/generate", {"model": "test", "keep_alive": 0, "stream": False})]
+
+
+def test_shared_plan_uses_active_promises_and_exact_single_gpu(tmp_path, monkeypatch):
+    weights = tmp_path / "weights"
+    weights.touch()
+    with weights.open("r+b") as f:
+        f.truncate(35000 * 1048576)
+    discovered = inventory()
+    discovered["lease_policy"] = {"sharing": {"single_gpu": "positive budgets"}}
+    discovered["parallel_pool"] = {"vram_reserve_mib": 8192}
+    discovered["active_leases"] = [
+        {"gpu_uuids": [GPU_A], "requested_mib": 16000, "committed_mib": 16000, "state": "active"},
+        {"gpu_uuids": [GPU_B], "requested_mib": 22500, "committed_mib": 22500, "state": "active"},
+        {"gpu_uuids": [GPU_C], "requested_mib": 5000, "exclusive": True, "state": "active"},
+    ]
+    info = {"general.architecture": "x", "x.block_count": 40, "x.attention.head_count_kv": 2,
+            "x.attention.key_length": 256, "x.attention.value_length": 256}
+    assert fast.shared_plan(discovered, {}, "model", weights, info, 1048576) == ([GPU_A], 57728)
+    monkeypatch.setenv("FREEHAND_LLAMA_GPU_UUIDS", GPU_B)
+    assert fast.shared_plan(discovered, {}, "model", weights, info, 1048576) == ([GPU_B], 51228)
+
+
+def test_shared_worker_pins_fitted_context_and_disables_unbounded_fit(monkeypatch):
+    contexts, executed = [], []
+    def fit_memory(binary, args, context):
+        contexts.append(context)
+        return 35000, context // 64, 1000
+    monkeypatch.setattr(fast, "fit_memory", fit_memory)
+    def execute(binary, args):
+        executed.append((binary, args))
+        raise SystemExit(0)
+    monkeypatch.setattr(fast.os, "execv", execute)
+    args = ["/fake/llama-server", "-c", "0", "--fit", "on"]
+    with pytest.raises(SystemExit):
+        fast.shared_worker(50000, 1048576, "/fake/llama-fit-params", args)
+    assert contexts[0] == 1048576 and contexts[-1] < contexts[0]
+    assert args[args.index("-c") + 1] == str(contexts[-1]) and args[args.index("--fit") + 1] == "off"
+    assert executed

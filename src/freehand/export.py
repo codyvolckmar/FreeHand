@@ -116,7 +116,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                 yield {"kind": "shared", "text": text}
             else:
                 yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")),
-                       "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                       "images": int(ev.get("images") or 0), "ts": ev.get("ts"),
+                       **({"source": ev["source"]} if ev.get("source") else {})}
         elif kind == "assistant":
             text = str(ev.get("text", ""))
             whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None

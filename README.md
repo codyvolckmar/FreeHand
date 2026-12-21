@@ -23,6 +23,9 @@ local GGUF models with n-gram speculative decoding for coding turns. It keeps th
 uses the regular Ollama API when a compatible server or GPU lease is unavailable.
 [Local inference settings](docs/config.md#local-inference-acceleration)
 
+Run `/telegram` to link a bot to the current session and work from your phone with live thinking, tool output,
+Markdown replies and queued prompts. [Telegram setup](docs/usage.md#telegram)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-header-dark.svg?v=bold-2">

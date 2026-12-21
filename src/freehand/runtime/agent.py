@@ -70,7 +70,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.26"
+VERSION = "0.1.27"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -1780,9 +1780,13 @@ class Agent:
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         if __package__ == "freehand.runtime":
-            from freehand.local_inference import accelerated
-            with accelerated(self):
-                return self._run_turn(interactive, checkpoint=checkpoint)
+            from freehand.local_inference import AccelerationConflict, accelerated
+            try:
+                with accelerated(self):
+                    return self._run_turn(interactive, checkpoint=checkpoint)
+            except AccelerationConflict as exc:
+                self.log(str(exc))
+                return "error", str(exc)
         return self._run_turn(interactive, checkpoint=checkpoint)
 
     def _run_turn(self, interactive: bool, *, checkpoint: dict[str, int] | None = None) -> tuple[str, str]:

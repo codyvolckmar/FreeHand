@@ -754,6 +754,35 @@ def test_a_link_in_a_reply_reads_as_its_words_and_address_not_as_escape_codes():
     assert shown == ["See the docs (https://example.com/docs) now.", "linked words"]
 
 
+def test_full_thinking_streams_partial_tokens_before_the_step_finishes():
+    log = tui.ScreenLog()
+    console = Console(file=log, force_terminal=True, width=80)
+    logc = tui.LogConsole(console, log)
+    r = ui.Renderer(console, thinking="full", live=True)
+    r.logc = logc
+    r.live_blocks = True
+    r.user("Think about this.")
+
+    def event(name, data):
+        r("stream", {"event": name, "data": data})
+
+    event("response.reasoning_summary_part.added", {})
+    event("response.reasoning_summary_text.delta", {"delta": "FIRST_TOKEN"})
+    assert "FIRST_TOKEN" in "\n".join(log.lines)
+    event("response.reasoning_summary_text.delta", {"delta": " arrives live. "})
+    assert "FIRST_TOKEN arrives live." in "\n".join(log.lines)
+    event("response.reasoning_summary_text.delta", {"delta": "word " * 160 + "LAST_TOKEN"})
+    assert "LAST_TOKEN" in "\n".join(log.lines)
+    event("response.reasoning_summary_part.done", {})
+    event("response.output_text.delta", {"delta": "Final answer"})
+    event("response.completed", {})
+    out = "\n".join(log.lines)
+    assert out.count("FIRST_TOKEN") == out.count("LAST_TOKEN") == 1
+    assert "Final answer" in out
+    logc.reflow(60)
+    assert "FIRST_TOKEN" in "\n".join(log.lines) and "LAST_TOKEN" in "\n".join(log.lines)
+
+
 def test_long_single_line_thinking_keeps_the_tail_and_final_reply():
     buf = io.StringIO()
     r = ui.Renderer(Console(file=buf, width=48), thinking="full", live=True)

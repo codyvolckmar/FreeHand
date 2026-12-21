@@ -467,6 +467,8 @@ class Controller:
         elif kind == "retry":
             self._said = ""                               # the call streams the whole reply again
             self.emit({"type": "retry", **data})
+        elif kind == "local_inference":
+            self.emit({"type": "local_inference", **data})
         elif kind == "transport_fallback":
             self._said = ""
             self.emit({"type": kind, **data})

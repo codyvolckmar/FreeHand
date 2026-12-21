@@ -101,6 +101,7 @@ def launch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(fast.subprocess, "Popen", popen)
     monkeypatch.setattr(fast, "discovery", discovery)
+    monkeypatch.setattr(fast, "broker_status", lambda: {"foreign_gpu_processes": {}, "parallel_pool": {"lanes": []}})
     monkeypatch.setattr(fast, "local_json", local_json)
     monkeypatch.setattr(fast, "close", stopped.append)
     return agent, cfg, commands, stopped, proc
@@ -223,3 +224,55 @@ def test_registered_workflow_continues_using_its_configured_endpoint(launch):
     with fast.accelerated(agent):
         assert agent.cfg is original
     assert not commands
+
+
+def test_effective_config_uses_the_template_effort_levels():
+    cfg = {"model": "arbitrary/model", "reasoning_effort": "max", "max_output_tokens": 4096}
+    props = {"default_generation_settings": {"n_ctx": 1048576},
+             "chat_template_caps": {"reasoning_effort_levels": ["low", "high", "xhigh"],
+                                    "reasoning_effort_rejected": ["max", "medium"]}}
+    effective = fast.effective_config(cfg, "http://127.0.0.1:8000", props)
+    assert effective["reasoning_effort"] == "xhigh"
+    assert cfg["reasoning_effort"] == "max"
+    assert effective["context_window"] == 1048576
+    assert effective["max_output_tokens"] == 4096
+    cfg["reasoning_effort"] = "none"
+    assert fast.effective_config(cfg, "http://127.0.0.1:8000", props)["reasoning_effort"] == "none"
+
+
+def test_unleased_existing_gguf_blocks_duplicate_load(launch, monkeypatch):
+    agent, original, commands, stopped, _ = launch
+    weights = agent.log_dir / "weights"
+    monkeypatch.setattr(fast, "process_args", lambda pid: ["llama-server", "-m", str(weights), "--port", "47083",
+                                                          "--spec-type", "ngram-mod"])
+    monkeypatch.setattr(fast, "broker_status", lambda: {"foreign_gpu_processes": {"123@GPU-a": 5000}, "leases": []})
+    with pytest.raises(fast.AccelerationConflict, match="no usable GPU lease"):
+        with fast.accelerated(agent):
+            pytest.fail("Must not route to Ollama while the selected GGUF is already loaded without a lease")
+    assert not commands and not stopped and agent.cfg is original
+
+
+def test_matching_leased_server_is_reused_with_its_alias(launch, monkeypatch):
+    agent, original, commands, stopped, _ = launch
+    weights = agent.log_dir / "weights"
+    monkeypatch.setattr(fast, "process_args", lambda pid: ["llama-server", "-m", str(weights), "--port", "47083",
+                                                          "--spec-type", "ngram-mod"])
+    monkeypatch.setattr(fast, "broker_status", lambda: {"foreign_gpu_processes": {"123@GPU-a": 5000},
+                        "leases": [{"state": "active", "cuda_processes": ["123@GPU-a"], "gpu_uuids": [GPU_A]}]})
+    monkeypatch.setattr(fast, "local_json", lambda port, path, **kw: [{"speculative": True}] if path == "/slots" else
+                        {"model_alias": "resident", "model_path": str(weights),
+                         "default_generation_settings": {"n_ctx": 32768}})
+    with fast.accelerated(agent):
+        assert agent.cfg["api_base"] == "http://127.0.0.1:47083/v1"
+        assert agent.cfg["model"] == original["model"]
+        assert agent.cfg["request_extra"]["model"] == "resident"
+    assert not commands and not stopped and agent.cfg is original
+
+
+def test_managed_ollama_copy_on_other_scope_prevents_second_load(launch, monkeypatch):
+    agent, original, commands, stopped, _ = launch
+    monkeypatch.setattr(fast, "broker_status", lambda: {"foreign_gpu_processes": {}, "parallel_pool": {"lanes": [
+        {"model": original["model"], "gpu_uuids": [GPU_B], "in_flight": 0}]}})
+    with fast.accelerated(agent):
+        assert agent.cfg is original
+    assert not commands and not stopped

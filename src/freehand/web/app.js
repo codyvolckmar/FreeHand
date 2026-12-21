@@ -1797,6 +1797,10 @@ function showEvent(ev) {
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
       break;
+    case "local_inference":
+      closeBlocks();
+      add(el("div", "note", ev.message));
+      break;
     case "compaction_start":
       closeBlocks();
       add(el("div", "note", "Compacting context…"));

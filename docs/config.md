@@ -73,7 +73,10 @@ can be retained by choosing `"local_inference": "ollama"`.
 The server must support `--spec-type ngram-mod`, `--spec-ngram-mod-n-max`, `--fit` and Jinja templates. Freehand
 probes those options before reserving GPUs. Launch details are recorded in the session's `log/local-inference.log`.
 No inference request is sent to the fast server before its health check, speculative slot and broker lease
-readiness succeed.
+readiness succeed. Freehand reuses matching speculative servers with verified active GPU leases, refuses to
+start inference when an unleased copy of the selected GGUF is already resident, and preserves a managed Ollama
+copy when it is serving requests or runs outside the proposed accelerated GPU scope. The terminal reports which
+backend it is using. Reasoning effort is fitted to the live chat template's supported levels for accelerated calls.
 
 ### Models settings (web and desktop)
 
@@ -410,7 +413,7 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `editor_mode` | `emacs`, `vim` | `emacs` | the input's keys; written by `/vim` |
 | `mouse` | `true`, `false` | `true` | `false` leaves selection and scrolling to the terminal; written by `/mouse` |
 | `auto_update` | `true`, `false` | `true` | freehand-local from npm: `true` installs a newer release (checked once a day) for the next launch, `false` only says it is out; written by `/update on` / `off`. `FREEHAND_NO_UPDATE_CHECK=1` skips the check |
-| `show_thinking` | `titles`, `full`, `off` | `titles` | terminal only (`/thinking`); ignored by web/desktop |
+| `show_thinking` | `titles`, `full`, `off` | `titles` | terminal only (`/thinking`); `full` streams reasoning into the conversation as deltas arrive in the interactive terminal |
 | `web_theme` | `dark`, `light`, `system` | `dark` | the colours of `freehand web` and the desktop app |
 | `web_projects` | lists `added`, `hidden` | none | folders added to, and taken off, the page's projects |
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |

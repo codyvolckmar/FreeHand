@@ -622,6 +622,9 @@ class Renderer:
         self.thinking = thinking if thinking in self.THINKING else "titles"
         self.summary = ""                    # the reasoning summary part being streamed
         self.summary_shown = 0               # where the paragraph after its title starts
+        self.streamed_thinking = False
+        self.thinking_line: list[str] | None = None
+        self.thinking_block: Deferred | None = None
         self.printed = False                 # anything on screen yet (items are separated by a line)
         self.in_turn = False                 # inside a turn: items hang off the thread, gaps are " │"
         self.last_kind: str | None = None
@@ -818,9 +821,11 @@ class Renderer:
         """A model call is tried again. What the failed attempt had already streamed comes off the screen (the
         retry streams the whole reply again); on the full screen the activity line says why, elsewhere a line."""
         self.spinner.stop()
-        streamed = self.partial or self.md or self.open
+        streamed = self.partial or self.md or self.open or self.streamed_thinking
         self.partial, self.open, self.md, self.fence = "", None, [], False
         self.summary, self.summary_shown, self.title = "", 0, None
+        self.streamed_thinking = False
+        self.thinking_line = self.thinking_block = None
         if self.call_state is not None:
             mark, self.printed, self.last_kind, self.in_reply, self.stream_chars = self.call_state
             if self.logc is not None:
@@ -864,6 +869,8 @@ class Renderer:
             self.retry(data)
         elif kind == "transport_fallback":
             self.retry({"reason": data["message"], "detail": data.get("detail", ""), "wait_s": 0}, fallback=True)
+        elif kind == "local_inference":
+            self.notice(data["message"], "warn" if data.get("warning") else "dim")
         elif kind == "stream":
             self.retrying, self.heard = None, True
             event, d = data["event"], data["data"]
@@ -875,8 +882,11 @@ class Renderer:
                 self.settle()
             elif event == "response.reasoning_summary_text.delta":
                 self.stream_chars += len(d.get("delta", ""))
-                self.summary += d.get("delta", "")
+                delta = d.get("delta", "")
+                self.summary += delta
                 self.find_title(final=False)
+                if self.thinking == "full" and self.logc is not None:
+                    self.stream_thinking(delta if self.streamed_thinking else self.summary)
             elif event == "response.reasoning_summary_part.done":
                 self.find_title(final=True)
             elif event in ("response.output_item.done", "response.completed"):
@@ -904,6 +914,48 @@ class Renderer:
         elif kind == "delivered":
             self.user(str(data.get("text", "")))
 
+    def stream_thinking(self, delta: str) -> None:
+        """Draw each reasoning delta in the live log, updating only its current line."""
+        if not delta:
+            return
+        if not self.streamed_thinking:
+            self.close_line()
+            self.gap("reasoning")
+            self.c.print(Text(" ◇ Thinking", style="dim"))
+            self.streamed_thinking = True
+        lines = delta.split("\n")
+        for i, line in enumerate(lines):
+            if line:
+                self.append_thinking_line(line)
+            if i < len(lines) - 1:
+                if self.thinking_line is None:
+                    self.c.print(Text(PIPE, style="rule"))
+                self.thinking_line = self.thinking_block = None
+
+    def append_thinking_line(self, text: str) -> None:
+        # Bound the mutable block so a long unbroken thought never redraws thousands of old tokens per delta.
+        limit = max(512, self.c.width * 4)
+        if self.thinking_line is not None:
+            text = self.thinking_line[0] + text
+        while text:
+            end = len(text)
+            if end > limit:
+                space = text.rfind(" ", limit // 2, limit)
+                end = space + 1 if space > 0 else limit
+            part, text = text[:end], text[end:]
+            if self.thinking_line is None:
+                current = [part]
+                self.thinking_line = current
+                self.thinking_block = Deferred(lambda current=current: gutter(
+                    self.c, Text(PIPE + " ", style="rule"), Text(clean(current[0]), style="dim italic"),
+                    Text(PIPE + " ", style="rule")))
+                self.c.print(self.thinking_block, no_wrap=True, crop=False)
+            else:
+                self.thinking_line[0] = part
+                self.thinking_block.changed()
+            if text:
+                self.thinking_line = self.thinking_block = None
+
     def find_title(self, final: bool) -> None:
         """Reasoning summaries arrive as "**Title**" followed by a paragraph. While the step is under way its title is
         the activity line; a summary without a bold title gets its first line once complete."""
@@ -930,6 +982,10 @@ class Renderer:
         self.find_title(final=True)
         title, body = self.title, self.summary[self.summary_shown:].strip()
         self.title, self.summary, self.summary_shown = None, "", 0
+        if self.streamed_thinking:
+            self.streamed_thinking = False
+            self.thinking_line = self.thinking_block = None
+            return
         # the interactive conversation leaves thinking out unless /thinking full is set
         if title is None or self.thinking == "off" or (self.live and self.thinking != "full"):
             return
@@ -3774,7 +3830,7 @@ class JsonEvents:
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed", "local_inference"):
             self.emit({"type": kind, **data})
 
     def close_line(self) -> None:

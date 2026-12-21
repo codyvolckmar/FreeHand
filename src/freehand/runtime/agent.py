@@ -70,7 +70,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.24"
+VERSION = "0.1.25"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -617,6 +617,13 @@ class ModelError(Exception):
         message = error_detail(self.body)
         return ("no tool call found for function call output" in message.lower()
                 or bool(UNPAIRED.search(message)))
+
+
+def image_capability_error(body: str) -> bool:
+    """The endpoint cannot accept images, regardless of the HTTP status it used."""
+    return bool(re.search(r"\b(?:image|vision|multimodal) inputs? (?:is|are) not supported\b|"
+                          r"\b(?:model|endpoint|server) (?:does not|doesn't) support (?:image|vision|multimodal)"
+                          r"(?: inputs?)?\b", error_detail(body), re.I))
 
 
 def image_input_error(body: str) -> bool:
@@ -1239,7 +1246,8 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 err = ModelError(exc.status, exc.body)
                 # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err) or attempt == limit:
+                if (exc.status < 500 or err.code in NON_RETRYABLE_CODES or image_capability_error(exc.body)
+                        or _compaction.overflow(err) or attempt == limit):
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
                 if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
@@ -1293,6 +1301,10 @@ class Agent:
         env = self.cfg.get("api_key_env") or self.provider.api_key_env
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
+        if image_capability_error(exc.body):
+            return (f"{host} cannot accept images (HTTP {status}): {detail} "
+                    "Enable vision on the endpoint or choose a vision-capable model, then retry. "
+                    "The attached images are retained in this session.")
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
@@ -1355,7 +1367,7 @@ class Agent:
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
-                if last.code in NON_RETRYABLE_CODES:
+                if last.code in NON_RETRYABLE_CODES or image_capability_error(exc.body):
                     raise last from None
                 # HTTP 5xx has already used its request retries. Only server advice permits another batch.
                 rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
@@ -1367,7 +1379,8 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or image_capability_error(exc.body)
+                        or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -1832,6 +1845,10 @@ class Agent:
                     continue
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
+                # A capability rejection describes the endpoint, so the image
+                # data can still be used after switching or repairing the model.
+                if image_capability_error(exc.body):
+                    return "error", self.failure_text(exc)
                 if (((exc.status in (400, 422) and re.search(r"image|vision|multimodal", exc.body, re.I))
                      or (exc.status == 200 and image_input_error(exc.body)))
                         and self.provider.strip_images(self.items)):

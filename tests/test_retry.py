@@ -39,6 +39,18 @@ def runner(tmp_path, monkeypatch):
     return mod, agent, waits, events, sends, script
 
 
+@pytest.mark.parametrize("status", [400, 422, 500])
+def test_unsupported_image_is_not_retried(runner, status):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"message": "image input is not supported - hint: provide the mmproj"}})
+    script([mod._providers.HTTPStatusError(status, body, 10)])
+    with pytest.raises(mod.ModelError) as result:
+        agent.call_model()
+    assert len(sends) == 1 and waits == []
+    assert "cannot accept images" in agent.failure_text(result.value)
+    assert "retained" in agent.failure_text(result.value)
+
+
 def test_http_retries_end_without_spending_the_stream_budget(runner):
     mod, agent, waits, events, sends, script = runner
     script([mod._providers.HTTPStatusError(503, '{"error":{"message":"busy"}}')] * 5)

@@ -181,6 +181,28 @@ def test_strict_gateway_accepts_path_images_without_rewriting_transcript(
     assert {"type": "image", "path": str(path)} in list(blocks(transcript(h)))
 
 
+@pytest.mark.parametrize("status", [400, 500])
+def test_unsupported_images_remain_available_after_endpoint_repair(tmp_path, monkeypatch, status):
+    error = ("error", status, {"error": {"message": "image input is not supported"}})
+    srv = FakeAnthropic([error])
+    try:
+        monkeypatch.setenv("FH_ANTHROPIC_KEY", "test-key")
+        h = make_session(tmp_path, srv.url, provider="anthropic", model="claude-opus-5-5",
+                         api_key_env="FH_ANTHROPIC_KEY", max_turns=5)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.items.extend(messages({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                                 "data": base64.b64encode(PNG).decode()}}))
+        agent.save_transcript()
+        agent.save_meta()
+        assert agent.run() == 1
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1
+    assert any(b["type"] == "image" for b in blocks(transcript(h)))
+    assert "cannot accept images" in meta(h)["finish_summary"]
+
+
 @pytest.mark.parametrize("status", [400, 422])
 @pytest.mark.parametrize("nested", [False, True])
 def test_image_rejection_is_stripped_and_retried(tmp_path, monkeypatch, status, nested):

@@ -151,11 +151,13 @@ Use `/telegram` from the terminal session you want to control remotely.
 
 Send prompts from Telegram and receive live thinking, responses, tool calls, running output and results as they
 arrive. Telegram rich messages support Markdown headings, lists, tables, links and fenced code. Older Bot API
-versions use formatted messages and live edits. Photos with captions can be sent to the session. Telegram prompts
+versions use formatted messages and live edits. Photos, documents, audio, video and other media can be sent to the
+session. Telegram prompts
 appear in the terminal with a blue Telegram marker, and prompts received during an active turn are queued.
-Send `/help` for commands, `/status` to inspect the session or `/stop` to interrupt a turn. Commands that use a
-terminal picker accept arguments where available, such as `/model NAME`, `/effort high` and `/thinking full`.
-Credential setup and session switching are available in the paired terminal.
+Send `/help` for commands, `/status` to inspect the session or `/stop` to interrupt a turn. Slash commands use the
+same command handler as the terminal. Reply with a number or text when a command presents a picker or asks a question.
+`/update` updates and restarts the linked session, and `/context` and `/export` send session files to Telegram.
+Explicit session switches from Telegram keep the bot paired within the original working folder.
 
 Each bot is bound to a single saved session and its working folder. Create a separate bot for each project you
 want to control. The connection resumes automatically with `freehand -c` or `freehand --resume ID` while that
@@ -166,9 +168,49 @@ in `~/.freehand/telegram/bindings.json`.
 | Command | What it does |
 |---|---|
 | `/telegram status` | inspect the linked bot and connection state |
-| `/telegram reconnect` | reconnect the saved pairing from the terminal |
-| `/telegram reset` | revoke the paired admin and issue a new confirmation code from the terminal |
+| `/telegram reconnect` | reconnect the saved pairing |
+| `/telegram reset` | revoke the paired admin and issue a new confirmation code in the terminal |
 | `/telegram release` | remove the pairing and disconnect the bot, from either interface |
+
+#### Extending the Telegram integration
+
+The model receives a short capability hint when the session is paired. It can discover Bot API methods on demand
+in the [Telegram Bot API documentation](https://core.telegram.org/bots/api). The shell command uses the session's
+paired bot credential internally.
+
+```sh
+freehand telegram info
+freehand telegram events
+freehand telegram event 1234
+freehand telegram download FILE_ID ./received.pdf
+freehand telegram call sendDocument '{"caption":"Your report"}' --chat --file document=report.pdf
+freehand telegram call sendMessage '{"text":"Pick one","reply_markup":{"inline_keyboard":[[{"text":"Yes","callback_data":"yes"}]]}}' --chat
+```
+
+Incoming files and interactive events are available as authenticated update JSON and may be fetched when needed.
+The `call` command accepts documented method names and arbitrary JSON parameters, and supports multipart uploads
+including `attach://` references. `--chat` supplies the paired chat ID; `$chat` is also accepted in chat ID fields.
+Use `freehand telegram subscribe '["message","callback_query","message_reaction"]'` for additional update types.
+Freehand manages update polling and the pairing lifecycle.
+
+### Reusable shell tools
+
+Freehand can register scripts for repeated use in a working folder, across sessions. The registry stores commands
+and descriptions privately under `~/.freehand/tools`, and the model can discover them without loading their source
+into context. Save a script in the workspace or the directory returned by `freehand tools directory`.
+
+```sh
+freehand tools directory
+freehand tools register --description "Send a report through Telegram" report -- python3 /path/to/report.py
+freehand tools list
+freehand tools show report
+freehand tools run report ./report.pdf
+freehand tools remove report
+```
+
+Registered tools run through the existing shell interface, with the active session environment. A Telegram-linked
+session also exposes the built-in `telegram` capability in the tool list. A script can call `freehand telegram`
+to implement its own file workflows, keyboards, callback handling and other Bot API features.
 
 ### Goals
 

@@ -219,7 +219,7 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
     return None
 
 
-def login_copilot(args: argparse.Namespace) -> int:
+def login_copilot(args: argparse.Namespace, tell: Any = None) -> int:
     from freehand.runtime import copilot
     if not getattr(args, "allow_plaintext", False):
         # Asked before the device code, so that an authorization on GitHub is never thrown away by a later "no".
@@ -236,29 +236,35 @@ def login_copilot(args: argparse.Namespace) -> int:
             print("Nothing was saved.")
             return 1
 
+    def say(text: str) -> None:
+        if tell is not None:
+            tell(text)
+        else:
+            print(text, flush=True)
+
     def notify(message: dict) -> None:
         data = message.get("login")
         if data:
-            print(f"Open {data['url']} and enter code {data['code']}.", flush=True)
+            say(f"Open {data['url']} and enter code {data['code']}.")
             if not args.no_browser:
                 import webbrowser
                 webbrowser.open(data["url"])
     try:
-        print("Starting the official Copilot runtime (first use may download it).", flush=True)
+        say("Starting the official Copilot runtime (first use may download it).")
         result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
         if not result.get("authenticated"):
-            print("GitHub Copilot sign-in was not completed.", file=sys.stderr)
+            (tell or (lambda text: print(text, file=sys.stderr)))("GitHub Copilot sign-in was not completed.")
             return 1
     except copilot.CopilotError as exc:
-        print(f"Copilot sign-in failed: {exc}", file=sys.stderr)
+        (tell or (lambda text: print(text, file=sys.stderr)))(f"Copilot sign-in failed: {exc}")
         return 1
-    print(f"Signed in with GitHub Copilot as {result.get('login') or 'your GitHub account'}.")
-    print("Requests use your Copilot subscription and are subject to its usage limits and billing.")
+    say(f"Signed in with GitHub Copilot as {result.get('login') or 'your GitHub account'}.")
+    say("Requests use your Copilot subscription and are subject to its usage limits and billing.")
     if args.default:
         from freehand import session
         session.set_default_provider(providers.COPILOT)
     else:
-        print("Use `freehand --provider copilot`, or sign in with --default for new sessions.")
+        say("Use `freehand --provider copilot`, or sign in with --default for new sessions.")
     return 0
 
 
@@ -1480,6 +1486,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
     agents_parser(sub.add_parser("agents", help="delegate work and exchange messages with local agents"))
+    from freehand import telegram_ops, tooling
+    tooling.configure(sub.add_parser("tools", help="discover, register and run reusable folder-local tools"))
+    telegram_ops.configure(sub.add_parser("telegram", help="the paired session's Bot API and files"))
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "ollama", "hyperdrive", *KEY_SERVICES,
@@ -1615,6 +1624,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     if args.command == "memory":
         return memory.run(args)
+    if args.command in ("telegram", "tools"):
+        return int(args.func(args))
     from freehand import session
     try:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.

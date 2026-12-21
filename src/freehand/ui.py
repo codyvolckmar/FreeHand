@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shlex
 import subprocess
@@ -1414,6 +1415,8 @@ class Interactive:
         self.telegram_store = telegram.Pairings()
         self.telegram_bridge: telegram.Bridge | None = None
         self.telegram_seen: str | None = None
+        self.telegram_seed: str | None = None
+        self.telegram_question: tuple[telegram.Bridge, queue.Queue[telegram.Incoming]] | None = None
         self.telegram_events: deque[tuple[telegram.Bridge, telegram.Incoming | str]] = deque()
         self.telegram_deferred: deque[tuple[telegram.Bridge, telegram.Incoming]] = deque()
         self.telegram_lock = threading.RLock()
@@ -1456,9 +1459,19 @@ class Interactive:
         if record.get("cwd") != str(self.cwd.resolve()):
             raise telegram.TelegramError("This Telegram pairing belongs to a different working directory.")
         bridge = telegram.Bridge(self.telegram_store, self.dir.name, record, self.telegram_received,
-                                 self.telegram_notice, api=api)
+                                 self.telegram_notice, api=api, commands=self.menu_commands())
         self.telegram_bridge = bridge
         bridge.start()
+        self.telegram_hint()
+
+    def telegram_hint(self) -> None:
+        bridge = self.telegram_bridge
+        if bridge is not None and bridge.paired and self.telegram_seed != bridge.generation:
+            self.telegram_seed = bridge.generation
+            command = session.own_command()
+            self.agent.notes.append(f"[harness] Telegram is connected. `{command} telegram --help` provides the paired "
+                                    f"Bot API, incoming events and file transfers; docs: {telegram.BOT_API_DOCS}. "
+                                    f"Use `{command} tools --help` to store and register reusable shell tools.")
 
     def ensure_telegram(self) -> None:
         if self.telegram_seen == self.dir.name:
@@ -1550,7 +1563,11 @@ class Interactive:
     def telegram_received(self, bridge: telegram.Bridge, incoming: telegram.Incoming) -> None:
         with self.telegram_lock:
             if bridge is self.telegram_bridge:
-                self.telegram_events.append((bridge, incoming))
+                if self.telegram_question is not None and self.telegram_question[0] is bridge:
+                    self.telegram_question[1].put(incoming)
+                    return
+                if not incoming.sensitive:
+                    self.telegram_events.append((bridge, incoming))
         self.schedule_idle()
 
     def telegram_notice(self, bridge: telegram.Bridge, message: str) -> None:
@@ -1563,20 +1580,23 @@ class Interactive:
         with self.telegram_lock:
             return bool(self.telegram_events or (self.telegram_deferred and not self.busy))
 
-    def dispatch_telegram(self) -> None:
+    def dispatch_telegram(self) -> bool:
         # The main input loop owns every command and picker; neither Telegram worker mutates the terminal directly.
+        self.telegram_hint()
         for _ in range(32):
             with self.telegram_lock:
                 pending = self.telegram_deferred if not self.busy and self.telegram_deferred else self.telegram_events
                 if not pending:
-                    return
+                    return False
                 bridge, item = pending.popleft()
             if bridge is not self.telegram_bridge or bridge.stopped.is_set():
                 continue
             if isinstance(item, str):
                 self.say(item, "dim")
                 continue
-            self.remote_telegram(bridge, item)
+            if self.remote_telegram(bridge, item) == "quit":
+                return True
+        return False
 
     def capture_telegram_output(self, renderable: Any) -> None:
         capture = self.telegram_capture
@@ -1591,7 +1611,7 @@ class Interactive:
         from freehand.telegram_render import code_block
         capture[1].append(code_block(stream.getvalue().strip()))
 
-    def remote_telegram(self, bridge: telegram.Bridge, item: telegram.Incoming) -> None:
+    def remote_telegram(self, bridge: telegram.Bridge, item: telegram.Incoming) -> str | None:
         text = item.text
         stripped = text.strip()
         pieces = stripped.split(None, 1)
@@ -1634,20 +1654,9 @@ class Interactive:
                         pass
                     finally:
                         api.close()
-            else:
-                bridge.reply(f"Paired with session `{self.dir.name}` in `{self.cwd.name}`. "
-                             "/telegram release disconnects; reset and credentials are handled locally.")
-            return
-        # A bot is paired to one session. Session switching and local credential/desktop controls stay local.
-        if stripped.startswith("/mcp"):
-            # MCP registration can contain shared credentials; it is handled in the paired terminal.
-            from freehand import mcp
-            if stripped == "/mcp":
-                available = mcp.servers(session.load_settings())
-                bridge.reply("MCP servers:\n" + "\n".join(available) if available else "No MCP servers configured.")
-            else:
-                bridge.reply("Change or inspect MCP connections from the local terminal.")
-            return
+                return None
+            if arg.strip() == "reset":
+                bridge.reply_now("Resetting the pairing. The new confirmation code will appear in the terminal.")
         if command == "/copy" and not text[:1].isspace():
             replies = self.replies()
             what, _, rest = arg.partition(" ")
@@ -1665,11 +1674,6 @@ class Interactive:
             else:
                 bridge.reply(replies[-number])
             return
-        local_only = {"/new", "/resume", "/fork", "/quit", "/login", "/logout", "/context", "/computer",
-                      "/update", "/mouse", "/vim", "/theme"}
-        if command in local_only and not text[:1].isspace():
-            bridge.reply(f"{command} is a local terminal command. This bot stays linked to its current session.")
-            return
         if command == "/export" and arg:
             target = (self.cwd / Path(arg).expanduser()).resolve()
             if not target.is_relative_to(self.cwd.resolve()):
@@ -1683,27 +1687,34 @@ class Interactive:
             return
         output: list[str] = []
         self.telegram_capture = (threading.get_ident(), output)
+        outcome = None
         try:
-            if command == "/model" and not arg:
-                self.say(f"Current model: {self.agent.cfg.get('model')}\nUse /model NAME. Available models:")
-                self.say("\n".join(self.models()) or "Model list unavailable.")
-            elif command == "/effort" and not arg:
-                self.say(f"Current effort: {self.agent.cfg.get('reasoning_effort')} · /effort "
-                         + " | ".join(session.model_efforts(self.agent.cfg)))
-            elif command == "/thinking" and not arg:
-                self.say(f"Thinking: {self.renderer.thinking} · /thinking titles | full | off")
+            if command == "/context":
+                path = self.dir / "transcript.json"
+                if path.is_file():
+                    bridge.api.request("sendDocument", {"chat_id": bridge.record["chat_id"]}, {"document": path})
+                    self.say("Sent the session transcript to Telegram.")
+                else:
+                    self.say("No transcript yet.")
             else:
-                self.handle(text, source="telegram", extra_images=item.images)
+                outcome = self.handle(text, source="telegram", extra_images=item.images)
+                if command == "/export" and any(line.startswith("Saved ") for line in output):
+                    path = self.cwd / Path(arg).expanduser() if arg else self.cwd / f"freehand-{self.dir.name}.html"
+                    bridge.api.request("sendDocument", {"chat_id": bridge.record["chat_id"]}, {"document": path})
         except (telegram.TelegramError, session.SettingsError, OSError, ValueError) as exc:
             self.say(str(exc), "warn")
         finally:
             self.telegram_capture = None
         if command == "/help":
             output.append("/stop interrupts the current turn. /telegram release disconnects this private chat. "
-                          "Use arguments for model, effort and thinking. "
-                          "Session switching and credential setup stay local.")
-        if output:
-            bridge.reply("\n\n".join(output))
+                          "For pickers, reply with a choice number or the requested text.")
+        target = self.telegram_bridge
+        if target is not None and target.paired:
+            if outcome == "quit":
+                target.reply_now("\n\n".join(output) or "Freehand is closing this terminal session.")
+            elif output:
+                target.reply("\n\n".join(output))
+        return outcome
 
     def telegram_turn_end(self, status: str, summary: str, elapsed: float = 0, rate: str = "") -> None:
         bridge = self.telegram_bridge
@@ -1714,8 +1725,15 @@ class Interactive:
             bridge.enqueue("turn_end", status=status, summary=summary, receipt=receipt)
 
     def open(self, session_dir: Path) -> None:
+        bridge = self.telegram_bridge
+        moved = None
+        if bridge is not None and bridge.paired and self.telegram_capture is not None and session_dir != self.dir:
+            cwd = session.info(session_dir).get("cwd")
+            moved = self.telegram_store.move(self.dir.name, session_dir.name, bridge.generation,
+                                             str(Path(cwd or self.cwd).resolve()))
         self.close_telegram()
         self.telegram_seen = None
+        self.telegram_seed = None
         self.goal_file.close()
         self.goal_file = goals.GoalFile(session_dir)
         self.goal_state = None
@@ -1739,6 +1757,9 @@ class Interactive:
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         self.load_goal()
+        if moved is not None:
+            self.start_telegram(moved)
+            self.telegram_seen = self.dir.name
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
@@ -2139,10 +2160,17 @@ class Interactive:
                 self.update_pending = True
                 return "Update queued. Freehand will save its place after the current round."
             self.update_pending = False
-        done, result = self.wait(f"Asking npm for the newest {selfupdate.PACKAGE}", selfupdate.update_for_restart)
-        if done:
-            self.restart_launcher = result[0]
-        return result[1] if done else "Update stopped."
+        bridge = getattr(self, "telegram_bridge", None)
+        if bridge is not None:
+            bridge.paused.set()
+        try:
+            done, result = self.wait(f"Asking npm for the newest {selfupdate.PACKAGE}", selfupdate.update_for_restart)
+            if done:
+                self.restart_launcher = result[0]
+            return result[1] if done else "Update stopped."
+        finally:
+            if bridge is not None and self.restart_launcher is None:
+                bridge.paused.clear()
 
     def checkpoint_for_update(self) -> bool:
         with self.queue_lock:
@@ -2227,10 +2255,19 @@ class Interactive:
                     self.say(self.update_news.pop(0), "dim")
                 if self.setup_due:                      # nothing to sign a request with: offer the ways to get it
                     self.setup_due = False
-                    self.login()
+                    if self.telegram_bridge is not None and self.telegram_bridge.paired:
+                        self.telegram_bridge.reply("Use /login to configure the model connection.")
+                    else:
+                        self.login()
                     continue
                 if self.update_pending and not self.busy and not self.prefill:
-                    self.say(self.update(), "dim")
+                    update_result = self.update()
+                    self.say(update_result, "dim")
+                    if self.telegram_bridge is not None:
+                        if self.restart_launcher is not None:
+                            self.telegram_bridge.reply_now(update_result)
+                        else:
+                            self.telegram_bridge.reply(update_result)
                     if self.restart_launcher is not None:
                         break
                 if not self.busy and not self.update_pending and self.agent.meta.get("status") == "update_checkpoint":
@@ -2259,7 +2296,8 @@ class Interactive:
                     break
                 if text == TELEGRAM_EVENT:
                     self.telegram_draft = self.prompt.buffer.document
-                    self.dispatch_telegram()
+                    if self.dispatch_telegram():
+                        break
                     continue
                 if text == tui.REWIND:
                     self.rewind()
@@ -2921,7 +2959,7 @@ class Interactive:
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, **more: Any) -> Any:
         if self.telegram_capture is not None and self.telegram_capture[0] == threading.get_ident():
-            raise telegram.RemoteInteraction("This command needs an explicit argument or a local terminal choice.")
+            return self.telegram_select(title, rows, initial, subtitle, **more)
         self.asking = title
         try:
             return tui.select(title, rows, style=self.style, subtitle=subtitle, initial=initial, filterable=filterable,
@@ -2932,7 +2970,8 @@ class Interactive:
     def secret(self, title: str, subtitle: str = "") -> str | None:
         """Something typed without being shown (an API key). It is returned to the caller and kept nowhere here."""
         if self.telegram_capture is not None:
-            raise telegram.RemoteInteraction("Enter credentials locally in the terminal.")
+            return self.telegram_ask(title, "Send the secret here or /cancel. Freehand attempts to delete the "
+                                     "message and keeps the secret out of session history.", secret=True)
         self.asking = title
         try:
             return tui.secret(title, style=self.style, subtitle=subtitle, input=self.pt_input, output=self.pt_output,
@@ -2952,13 +2991,89 @@ class Interactive:
 
     def ask(self, title: str, subtitle: str = "", default: str = "") -> str | None:
         if self.telegram_capture is not None:
-            raise telegram.RemoteInteraction("This command needs an explicit argument or a local terminal response.")
+            answer = self.telegram_ask(title, subtitle + (f"\n/default uses {default}" if default else ""))
+            return default if answer == "/default" else answer
         self.asking = title
         try:
             return tui.ask(title, style=self.style, subtitle=subtitle, default=default, input=self.pt_input,
                            output=self.pt_output, log=self.log)
         finally:
             self.asking = None
+
+    def telegram_ask(self, title: str, subtitle: str = "", *, secret: bool = False) -> str | None:
+        bridge = self.telegram_bridge
+        if bridge is None or not bridge.paired:
+            raise telegram.RemoteInteraction("The Telegram connection has closed.")
+        answers: queue.Queue[telegram.Incoming] = queue.Queue()
+        cancelled = threading.Event()
+        with self.telegram_lock:
+            self.telegram_question = (bridge, answers)
+            if secret:
+                bridge.secret_pending.set()
+        try:
+            if self.telegram_capture is not None and self.telegram_capture[1]:
+                bridge.reply("\n\n".join(self.telegram_capture[1]))
+                self.telegram_capture[1].clear()
+            bridge.reply(f"**{title}**\n\n{subtitle}\n\nReply here, or send /cancel.")
+
+            def receive() -> str | None:
+                until = time.monotonic() + 300
+                while not cancelled.is_set() and not bridge.stopped.is_set() and time.monotonic() < until:
+                    try:
+                        answer = answers.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if answer.text.strip() in ("/cancel", "/stop"):
+                        return answer.text.strip()
+                    if not answer.images and (not secret or answer.sensitive):
+                        return answer.text.strip()
+                    bridge.reply("Reply with text or /cancel.")
+                return None
+
+            done, answer = self.wait(f"Waiting for Telegram · {title}", receive)
+            if done and answer == "/stop" and self.busy:
+                self.interrupt()
+            if answer in ("/cancel", "/stop"):
+                return None
+            return answer if done else None
+        finally:
+            cancelled.set()
+            bridge.secret_pending.clear()
+            with self.telegram_lock:
+                self.telegram_question = None
+
+    def telegram_select(self, title: str, rows: list[tuple[str, str]], initial: int, subtitle: str, **more: Any) -> Any:
+        # Numbered choices avoid depending on Telegram client support for terminal picker widgets.
+        page = min(initial // 20, max(0, (len(rows) - 1) // 20))
+        actions = [action for action in (more.get("actions") or {}).values() if action != "all"]
+        while True:
+            start = page * 20
+            choices = [f"{i + 1}. {name}" + (f" · {detail}" if detail else "")
+                       for i, (name, detail) in enumerate(rows[start:start + 20], start)]
+            hints = [subtitle, *choices, "Reply with the choice number or name."]
+            if len(rows) > 20:
+                hints.append(f"Page {page + 1}/{(len(rows) + 19) // 20} · /next · /prev")
+            if actions:
+                hints.append("Actions: " + ", ".join(f"{action} NUMBER" for action in actions))
+            if more.get("typed"):
+                hints.append("You can enter a name that is not listed.")
+            answer = self.telegram_ask(title, "\n".join(hints))
+            if answer is None:
+                return None
+            if answer == "/next" and start + 20 < len(rows):
+                page += 1
+            elif answer == "/prev" and page:
+                page -= 1
+            elif answer.isdecimal() and 1 <= int(answer) <= len(rows):
+                return int(answer) - 1
+            elif (matches := [i for i, (name, _) in enumerate(rows) if name == answer]):
+                return matches[0]
+            elif (words := answer.split()) and len(words) == 2 and words[0] in actions and words[1].isdecimal():
+                index = int(words[1]) - 1
+                if 0 <= index < len(rows):
+                    return words[0], index
+            elif more.get("typed") and not answer.startswith("/"):
+                return answer
 
     def say(self, text: str, style_: str = "") -> None:
         self.renderer.info(Text(clean(text), style=style_))
@@ -3429,7 +3544,7 @@ class Interactive:
             else:
                 self.say("Usage: /rename <title>", "dim")
         elif cmd == "/export":
-            target = Path(arg).expanduser() if arg else self.cwd / f"freehand-{self.dir.name}.html"
+            target = self.cwd / Path(arg).expanduser() if arg else self.cwd / f"freehand-{self.dir.name}.html"
             text = session.export_markdown(self.dir) if target.suffix.lower() in (".md", ".markdown") else export.export_html(self.dir)
             target.write_text(text, encoding="utf-8")
             link = Text("Saved ")
@@ -3521,7 +3636,12 @@ class Interactive:
             if self.select("Keep the GitHub sign-in in a file?", [("Continue", "shows a GitHub device code next"),
                                                                  ("Cancel", "nothing is saved")],
                            filterable=False, subtitle=copilot.storage_notice()) == 0:
-                cli.login_copilot(argparse.Namespace(no_browser=False, default=True, allow_plaintext=True))
+                bridge = self.telegram_bridge if getattr(self, "telegram_capture", None) is not None else None
+                args = argparse.Namespace(no_browser=bridge is not None, default=True, allow_plaintext=True)
+                if bridge is not None:
+                    self.wait("Waiting for GitHub Copilot sign-in", lambda: cli.login_copilot(args, tell=bridge.reply))
+                else:
+                    cli.login_copilot(args)
             else:
                 self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
         elif pick == 0:
@@ -3536,9 +3656,15 @@ class Interactive:
     def login_chatgpt(self) -> None:
         store = auth.Store()
         hint = cli.remote_sign_in()
+        bridge = self.telegram_bridge if getattr(self, "telegram_capture", None) is not None else None
+        if bridge is not None and not hint:
+            hint = (f"The browser callback uses port {auth.DEFAULT_PORT} on this machine. Open the link there "
+                    "or forward that port to the machine running your browser.")
 
         def notify(text: str) -> None:
             words, _, url = text.partition("\n")
+            if bridge is not None:
+                bridge.reply(text + (f"\n\n{hint}" if hint else ""))
             self.say(words)
             # The link as one line of its own with nothing before it: copied from the screen, it still opens.
             self.c.print(Text(url, style="accent"), overflow="fold", crop=False)

@@ -1134,6 +1134,8 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     names = mcp.advertised_names(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
+    own = own_command()
+    parts.append(f"Reusable shell tools: `{own} tools list` discovers tools; `{own} tools --help` covers registration.")
     if computer_on():
         from freehand import computer
         parts.append(computer.note(own_command() + " computer"))

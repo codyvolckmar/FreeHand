@@ -5,16 +5,20 @@ import contextlib
 import hashlib
 import hmac
 import http.client
+import io
 import json
+import mimetypes
+import os
 from pathlib import Path
 import queue
 import re
 import secrets
+import stat
 import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import quote
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from freehand.runtime import auth
 from freehand.telegram_render import Waterfall
@@ -26,10 +30,13 @@ except ImportError:
 
 
 BOT_FATHER = "https://t.me/BotFather"
+BOT_API_DOCS = "https://core.telegram.org/bots/api"
 PAIR_TTL = 600
 POLL_SECONDS = 10
 TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,200}\Z")
 USERNAME = re.compile(r"[A-Za-z0-9_]{3,64}\Z")
+METHOD = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+FIELD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 
 
 class TelegramError(ValueError):
@@ -40,13 +47,14 @@ class TelegramError(ValueError):
 
 
 class RemoteInteraction(TelegramError):
-    """This command needs a local terminal picker or credential prompt."""
+    """The remote command's interaction cannot continue."""
 
 
 @dataclass(frozen=True)
 class Incoming:
     text: str
     images: tuple[tuple[str, bytes], ...] = ()
+    sensitive: bool = False
 
 
 class BotAPI:
@@ -61,15 +69,24 @@ class BotAPI:
         self.closed = False
 
     def call(self, method: str, **fields: Any) -> Any:
-        timeout = POLL_SECONDS + 8 if method == "getUpdates" else 12
+        return self.request(method, fields)
+
+    def request(self, method: str, fields: dict[str, Any], uploads: dict[str, Path] | None = None) -> Any:
+        if not METHOD.fullmatch(method):
+            raise TelegramError("Invalid Bot API method name.")
+        timeout = 120 if uploads else POLL_SECONDS + 8 if method == "getUpdates" else 12
         conn = http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
         with self.lock:
             if self.closed:
                 raise TelegramError("Telegram connection closed.")
             self.connections.add(conn)
         try:
-            body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
-            conn.request("POST", f"/bot{self.token}/{method}", body=body, headers={"Content-Type": "application/json"})
+            path = f"/bot{self.token}/{method}"
+            if uploads:
+                self.multipart(conn, path, fields, uploads)
+            else:
+                body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+                conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
@@ -86,21 +103,63 @@ class BotAPI:
             return answer.get("result")
         except TelegramError:
             raise
-        except (OSError, http.client.HTTPException, ValueError, TypeError):
+        except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
             # Never put an exception containing the credential-bearing HTTPS request path in the conversation.
-            raise TelegramError(f"Telegram {method} did not return a readable response.") from None
+            raise TelegramError(f"Telegram {method} failed ({type(exc).__name__}).") from None
         finally:
             conn.close()
             with self.lock:
                 self.connections.discard(conn)
 
-    def photo(self, file_id: str, max_bytes: int = 4_000_000) -> bytes:
+    @staticmethod
+    def multipart(conn: http.client.HTTPSConnection, path: str, fields: dict[str, Any],
+                  uploads: dict[str, Path]) -> None:
+        boundary = secrets.token_hex(24)
+        if any(not FIELD.fullmatch(key) for key in (*fields, *uploads)) or fields.keys() & uploads.keys():
+            raise TelegramError("Invalid or repeated multipart field name.")
+        parts = []
+        with contextlib.ExitStack() as stack:
+            for name, value in fields.items():
+                header = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                body = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                parts.append((header.encode() + body.encode() + b"\r\n", None, 0))
+            for name, file in uploads.items():
+                if not file.is_file():
+                    raise TelegramError("Upload a regular file.")
+                stream = stack.enter_context(file.open("rb"))
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise TelegramError("Upload a regular file.")
+                filename = file.name.replace('"', "_").replace("\\", "_").replace("\r", "_").replace("\n", "_")
+                mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                header = (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+                          f"Content-Type: {mime}\r\n\r\n").encode()
+                parts.append((header, stream, info.st_size))
+            end = f"--{boundary}--\r\n".encode()
+            size = len(end) + sum(len(header) + count + (2 if stream else 0) for header, stream, count in parts)
+            conn.putrequest("POST", path)
+            conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            conn.putheader("Content-Length", str(size))
+            conn.endheaders()
+            for header, stream, count in parts:
+                conn.send(header)
+                if stream is not None:
+                    while count:
+                        data = stream.read(min(count, 65536))
+                        if not data:
+                            raise TelegramError("The upload file changed while it was being read.")
+                        conn.send(data)
+                        count -= len(data)
+                    conn.send(b"\r\n")
+            conn.send(end)
+
+    def download(self, file_id: str, target: BinaryIO, max_bytes: int = 20 * 1024 * 1024) -> int:
         file = self.call("getFile", file_id=file_id)
         path = file.get("file_path") if isinstance(file, dict) else None
         if (not isinstance(path, str) or not path or path.startswith("/") or ".." in path.split("/")
                 or (isinstance(file.get("file_size"), int) and file["file_size"] > max_bytes)):
-            raise TelegramError("That photo cannot be loaded or is too large.")
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=12)
+            raise TelegramError("That file cannot be downloaded or exceeds the Bot API file limit.")
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=120)
         with self.lock:
             if self.closed:
                 raise TelegramError("Telegram connection closed.")
@@ -108,16 +167,26 @@ class BotAPI:
         try:
             conn.request("GET", f"/file/bot{self.token}/" + quote(path, safe="/"))
             response = conn.getresponse()
-            data = response.read(max_bytes + 1)
-            if response.status != 200 or len(data) > max_bytes:
-                raise TelegramError("That photo could not be downloaded or is too large.")
-            return data
+            if response.status != 200:
+                raise TelegramError("Telegram file download failed.")
+            total = 0
+            while data := response.read(65536):
+                total += len(data)
+                if total > max_bytes:
+                    raise TelegramError("That file exceeds the Bot API file limit.")
+                target.write(data)
+            return total
         except (OSError, http.client.HTTPException):
-            raise TelegramError("Telegram photo download failed.") from None
+            raise TelegramError("Telegram file download failed.") from None
         finally:
             conn.close()
             with self.lock:
                 self.connections.discard(conn)
+
+    def photo(self, file_id: str, max_bytes: int = 4_000_000) -> bytes:
+        target = io.BytesIO()
+        self.download(file_id, target, max_bytes)
+        return target.getvalue()
 
     def close(self) -> None:
         with self.lock:
@@ -143,6 +212,40 @@ class BotAPI:
 
 def code_hash(code: str) -> str:
     return hashlib.sha256(code.encode()).hexdigest()
+
+
+def event_type(update: dict) -> tuple[str, dict]:
+    return next(((key, value) for key, value in update.items() if key != "update_id" and isinstance(value, dict)),
+                ("update", {}))
+
+
+def authorized_event(record: dict, kind: str, payload: dict) -> bool:
+    """Accept future event shapes with an identifiable paired private chat or authenticated user."""
+    if record.get("admin_id") is None:
+        return False
+    if kind == "poll":
+        return payload.get("id") in record.get("poll_ids", [])
+    message = payload.get("message")
+    chat = payload.get("chat") or (message.get("chat") if isinstance(message, dict) else None)
+    user = payload.get("from") or payload.get("user")
+    if user is not None and (not isinstance(user, dict) or user.get("id") != record["admin_id"] or user.get("is_bot")):
+        return False
+    if chat is not None:
+        return isinstance(chat, dict) and chat.get("type") == "private" and chat.get("id") == record["chat_id"]
+    return isinstance(user, dict) and payload.get("chat_type") in (None, "private", "sender")
+
+
+def event_prompt(update: dict) -> str:
+    from freehand import session
+    kind, payload = event_type(update)
+    media = next((key for key in ("document", "audio", "video", "voice", "video_note", "animation", "sticker", "photo")
+                  if key in payload), None)
+    description = f"{kind} ({media})" if media else kind
+    if media and isinstance(payload[media], dict) and payload[media].get("file_name"):
+        description += " " + str(payload[media]["file_name"])[:160]
+    command = f"{session.own_command()} telegram event {update['update_id']}"
+    caption = str(payload.get("caption") or payload.get("text") or "")
+    return f"[Telegram {description} received. Inspect with `{command}`.]" + (f"\n\n{caption}" if caption else "")
 
 
 class Pairings:
@@ -180,6 +283,54 @@ class Pairings:
         with self.locked() as data:
             return dict(data[sid]) if sid in data else None
 
+    def event_dir(self, sid: str, record: dict) -> Path:
+        return self.root / "events" / record.get("event_scope", sid) / record["generation"]
+
+    def save_event(self, sid: str, record: dict, update: dict) -> None:
+        directory = self.event_dir(sid, record)
+        message = update.get("message") or {}
+        if isinstance(message, dict) and isinstance(message.get("text"), str):
+            from freehand import mcp
+            text = message["text"].strip()
+            if mcp.registration_prompt(text) is not None or (text.startswith("/telegram ") and any(
+                    TOKEN.fullmatch(word) for word in text.split())):
+                update = {**update, "message": {**message, "text": "[Credential registration hidden]"}}
+        text = json.dumps(update, ensure_ascii=False, indent=2).replace(record["token"], "[Telegram token hidden]")
+        auth.Store(directory)._write_private(directory / f"{update['update_id']}.json", text + "\n")
+
+    def configure_updates(self, sid: str, generation: str, updates: list[str]) -> None:
+        with self.locked() as data:
+            record = data.get(sid)
+            if not record or record.get("generation") != generation:
+                raise TelegramError("Telegram pairing was released.")
+            default = ["message", "stopped_message_generation"]
+            record["allowed_updates"] = list(dict.fromkeys([*default, *updates])) if updates else []
+            self.save(data)
+
+    def move(self, sid: str, destination: str, generation: str, cwd: str) -> dict:
+        with self.locked() as data:
+            record = data.get(sid)
+            if not record or record.get("generation") != generation or record.get("cwd") != cwd:
+                raise TelegramError("The bot can only switch sessions within its paired working directory.")
+            if destination != sid and destination in data:
+                raise TelegramError("The destination session already has its own Telegram pairing.")
+            record.setdefault("event_scope", sid)
+            data[destination] = data.pop(sid)
+            self.save(data)
+            return dict(record)
+
+    def remember_poll(self, sid: str, generation: str, result: Any) -> None:
+        if not isinstance(result, dict) or not isinstance(result.get("poll"), dict):
+            return
+        with self.locked() as data:
+            record = data.get(sid)
+            poll_id = result["poll"].get("id")
+            chat = result.get("chat") or {}
+            if (record and record.get("generation") == generation and isinstance(poll_id, str)
+                    and isinstance(chat, dict) and chat.get("id") == record.get("chat_id")):
+                record["poll_ids"] = list(dict.fromkeys([*record.get("poll_ids", []), poll_id]))
+                self.save(data)
+
     def pair(self, sid: str, cwd: str, token: str, bot: dict) -> tuple[dict, str]:
         with self.locked() as data:
             for other, record in data.items():
@@ -206,10 +357,10 @@ class Pairings:
             self.save(data)
             return True
 
-    def claim(self, sid: str, generation: str, update: dict) -> tuple[str, Any, dict] | None:
+    def claim(self, sid: str, generation: str, update: dict, *, capture: bool = True) -> tuple[str, Any, dict] | None:
         """Claim an update once before executing user input, and atomically consume a valid pairing code."""
         update_id = update.get("update_id")
-        if type(update_id) is not int:
+        if type(update_id) is not int or update_id < 0:
             return None
         with self.locked() as data:
             record = data.get(sid)
@@ -245,8 +396,13 @@ class Pairings:
                         largest = photos[-1] if isinstance(photos, list) and photos else {}
                         if isinstance(largest, dict) and isinstance(largest.get("file_id"), str):
                             action, value = "photo", (largest["file_id"], str(message.get("caption") or ""))
+                        else:
+                            action, value = "event", update
                     else:
-                        action = "unsupported"
+                        action, value = "event", update
+            kind, payload = event_type(update)
+            if action == "ignore" and kind != "message" and authorized_event(record, kind, payload):
+                action, value = "event", update
             stopped = update.get("stopped_message_generation") or {}
             stopped = stopped if isinstance(stopped, dict) else {}
             target = stopped.get("chat") or {}
@@ -254,6 +410,8 @@ class Pairings:
             if (target.get("type") == "private" and record.get("admin_id") is not None
                     and target.get("id") == record.get("chat_id")):
                 action, value = "stop", stopped.get("draft_id")
+            if capture and action in ("message", "photo", "event", "stop"):
+                self.save_event(sid, record, update)
             self.save(data)
             return action, value, dict(record)
 
@@ -273,14 +431,18 @@ class Bridge:
     """A bot's poller and outbound waterfall, bound to one live terminal session."""
 
     def __init__(self, store: Pairings, sid: str, record: dict, received: Callable[["Bridge", Incoming], None],
-                 notice: Callable[["Bridge", str], None], api: BotAPI | None = None) -> None:
+                 notice: Callable[["Bridge", str], None], api: BotAPI | None = None,
+                 commands: dict[str, str] | None = None) -> None:
         self.store, self.sid, self.record = store, sid, dict(record)
         self.received, self.notice = received, notice
         self.api = api or BotAPI(record["token"])
         self.generation = record["generation"]
         self.stopped = threading.Event()
+        self.paused = threading.Event()
         self.events: queue.Queue[tuple[str, dict]] = queue.Queue()
         self.active_draft: int | None = None
+        self.secret_pending = threading.Event()
+        self.commands = {"/stop": "Interrupt the model", **(commands or {})}
         self.lock = store.polling_lock(record["bot_id"])
         self.poller = threading.Thread(target=self.poll, name=f"freehand-telegram-in-{sid}", daemon=True)
         self.sender = threading.Thread(target=self.send, name=f"freehand-telegram-out-{sid}", daemon=True)
@@ -314,27 +476,49 @@ class Bridge:
     def reply(self, text: str) -> None:
         self.enqueue("notice", message=text)
 
+    def reply_now(self, text: str) -> None:
+        """Send the final command result before a restart closes the outbound worker."""
+        try:
+            Waterfall(self.api_send, self.record["chat_id"], TelegramError, redact=self.mask_text).send(text)
+        except (OSError, ValueError) as exc:
+            if not self.stopped.is_set():
+                self.notice(self, f"Telegram output: {self.safe_error(exc)}")
+
     def poll(self) -> None:
         error = ""
+        menu_set = False
         try:
             while not self.stopped.is_set():
+                if self.paused.is_set():
+                    self.stopped.wait(0.2)
+                    continue
                 try:
                     record = self.live_record()
                     if not record:
                         return
+                    if record.get("admin_id") is not None and not menu_set:
+                        self.set_menu(record)
+                        menu_set = True
                     updates = self.api.call("getUpdates", offset=record.get("offset", 0), timeout=POLL_SECONDS,
-                                            allowed_updates=["message", "stopped_message_generation"])
+                                            allowed_updates=record.get("allowed_updates", []))
                     if self.stopped.is_set():
                         return
+                    if self.paused.is_set():
+                        continue
                     if not isinstance(updates, list):
                         raise TelegramError("Telegram returned unexpected updates.")
-                    error = ""
+                    if error:
+                        self.notice(self, "Telegram connection restored.")
+                        error = ""
                     for update in updates:
                         if self.stopped.is_set():
                             return
+                        if self.paused.is_set():
+                            break
                         if not isinstance(update, dict):
                             continue
-                        claimed = self.store.claim(self.sid, self.generation, update)
+                        secret = self.secret_pending.is_set()
+                        claimed = self.store.claim(self.sid, self.generation, update, capture=not secret)
                         if not claimed:
                             continue
                         action, value, self.record = claimed
@@ -344,44 +528,50 @@ class Bridge:
                                        f"Working folder: `{self.record['cwd']}`\n\n"
                                        "Send a prompt, or /help for commands. "
                                        "Only this private chat can control the session. /stop interrupts.")
-                            try:
-                                menu = {
-                                    "help": "List session commands", "stop": "Interrupt the model",
-                                    "status": "Session status", "model": "Select model", "effort": "Reasoning effort",
-                                    "thinking": "Thinking display", "diff": "Workspace changes", "usage": "Token usage",
-                                    "goal": "Set or manage a goal", "telegram": "Telegram pairing status or release",
-                                }
-                                commands = [{"command": cmd, "description": desc} for cmd, desc in menu.items()]
-                                self.api.call("setMyCommands", commands=commands,
-                                              scope={"type": "chat", "chat_id": self.record["chat_id"]})
-                            except TelegramError:
-                                pass
+                            self.set_menu(record)
+                            menu_set = True
                         elif action == "message":
-                            self.received(self, Incoming(value))
+                            if secret:
+                                try:
+                                    self.api.call("deleteMessage", chat_id=record["chat_id"],
+                                                  message_id=update["message"]["message_id"])
+                                except (KeyError, TelegramError):
+                                    pass
+                            self.received(self, Incoming(value, sensitive=secret))
                         elif action == "stop" and value == self.active_draft and value is not None:
                             self.received(self, Incoming("/stop"))
                         elif action == "photo":
                             try:
                                 photo = self.api.photo(value[0])
-                            except TelegramError as exc:
-                                self.reply(str(exc))
+                            except TelegramError:
+                                self.received(self, Incoming(event_prompt(update)))
                             else:
-                                self.received(self, Incoming(value[1] or "Look at this image.",
+                                self.received(self, Incoming(event_prompt(update),
                                                              (("Telegram photo", photo),)))
-                        elif action == "unsupported":
-                            self.reply("Send a text prompt or a photo with a caption.")
+                        elif action == "event":
+                            self.received(self, Incoming(event_prompt(update)))
                 except (TelegramError, OSError, ValueError) as exc:
                     if self.stopped.is_set():
                         return
+                    if self.paused.is_set():
+                        continue
                     text = self.safe_error(exc)
                     if text != error:
-                        self.notice(self, f"Telegram connection: {text}")
+                        self.notice(self, f"Telegram connection: {text} Reconnecting automatically.")
                         error = text
                     self.stopped.wait(max(2, min(60, getattr(exc, "retry_after", None) or 5)))
         finally:
             self.stopped.set()
             self.api.close()
             self.lock.close()
+
+    def set_menu(self, record: dict) -> None:
+        commands = [{"command": cmd.lstrip("/"), "description": desc[:256]} for cmd, desc in self.commands.items()
+                    if re.fullmatch(r"/[a-z0-9_]{1,32}", cmd) and desc][:100]
+        try:
+            self.api.call("setMyCommands", commands=commands, scope={"type": "chat", "chat_id": record["chat_id"]})
+        except TelegramError:
+            pass
 
     def safe_error(self, exc: BaseException) -> str:
         return str(exc).replace(str(self.record.get("token") or "secret-not-present"), "[hidden]")[:300]

@@ -582,13 +582,23 @@ def copy_to_clipboard(text: str, output: Any) -> None:
     import base64
     import shutil
     import subprocess
-    for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+    from pathlib import Path
+    candidates = [["pbcopy"]]
+    wayland, runtime_dir = os.environ.get("WAYLAND_DISPLAY"), os.environ.get("XDG_RUNTIME_DIR")
+    if wayland and (Path(wayland).is_absolute() or runtime_dir):
+        socket_path = Path(wayland) if Path(wayland).is_absolute() else Path(runtime_dir) / wayland
+        if socket_path.is_socket():
+            candidates.append(["wl-copy"])
+    if os.environ.get("DISPLAY"):
+        candidates.append(["xclip", "-selection", "clipboard"])
+    for cmd in candidates:
         if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
             try:
-                subprocess.run(cmd, input=text.encode(), timeout=2, check=True)
+                subprocess.run(cmd, input=text.encode(), timeout=2, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             except (OSError, subprocess.SubprocessError):
-                break
+                continue
     output.write_raw("\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x07")
     output.flush()
 

@@ -207,6 +207,8 @@ def test_terminal_pairs_and_routes_remote_prompts_commands_and_busy_interjection
         wait_until(lambda: drv.app.queued == ["queued remote thought"], what="remote interjection queued")
         drv.wait_idle()
         wait_until(lambda: bot.sent("Finished from model.") and bot.sent("tool-result"), what="waterfall")
+        wait_until(lambda: bot.sent("tok/s (incl. prefill)"), what="turn throughput")
+        assert "tok/s (incl. prefill)" in drv.out
         assert "Telegram" in drv.out and "first prompt from Telegram" in drv.out
         assert "queued remote thought" in drv.out and len(model.requests) == 2
         assert "unauthorized" not in json.dumps(model.requests)

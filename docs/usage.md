@@ -136,6 +136,10 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
 
+The turn completion line includes average output tokens per second across its model calls. When the runner reports
+decode timing, the rate uses generated tokens and decode time. Otherwise it uses output usage and model request time,
+including prompt evaluation. Tool execution time is excluded from the rate.
+
 ### Telegram
 
 Use `/telegram` from the terminal session you want to control remotely.

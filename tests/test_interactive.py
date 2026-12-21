@@ -15,6 +15,7 @@ from prompt_toolkit.keys import Keys
 from rich.console import Console
 
 from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say, transcript
+from fake_providers import FakeChat
 from repl_driver import Driver, wait_until
 from freehand import cli, session, ui
 from freehand.runtime import agent as runtime, progress
@@ -292,6 +293,48 @@ def test_repl_sends_a_message_with_context_runs_a_command_and_quits(tmp_path):
     assert sent["instructions"].endswith(session.INTERACTIVE_NOTE + progress.PROMPT)    # progress updates: on
     assert sent["reasoning"]["summary"] == "auto"
     assert "Hello from the model." in drv.out and "Session saved" in drv.out
+
+
+def test_turn_receipt_uses_weighted_decode_throughput_and_replays_it(tmp_path):
+    srv = FakeChat([
+        {"tool_calls": [("bash", {"command": "sleep 0.2; echo done"})],
+         "timings": {"predicted_n": 120, "predicted_ms": 1000}},
+        ("json", {"content": "Done.", "timings": {"predicted_n": 360, "predicted_ms": 5000}}),
+        {"content": "Again.", "timings": {"predicted_n": 200, "predicted_ms": 1000}},
+    ])
+    drv = None
+    try:
+        session.save_setting("api_base", srv.url + "/v1")
+        session.save_setting("provider", "openai-chat")
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        drv.turn("do it")
+        assert "avg 80.0 tok/s (decode)" in drv.out
+        drv.turn("again")
+        assert "avg 200.0 tok/s (decode)" in drv.out
+        assert drv.app.agent.turn_rate.tokens == 200
+        drv.quit()
+        drv = None
+        buf = io.StringIO()
+        app = ui.Interactive(d, tmp_path, console=Console(file=buf, width=120, force_terminal=False))
+        app.banner()
+        assert "avg 80.0 tok/s (decode)" in buf.getvalue()
+        assert "avg 200.0 tok/s (decode)" in buf.getvalue()
+    finally:
+        if drv is not None:
+            drv.quit()
+        srv.close()
+
+
+def test_turn_rate_uses_model_latency_when_decode_timing_is_unavailable(tmp_path):
+    agent = runtime.Agent(tmp_path / "session")
+    agent.account({"usage": {"output_tokens": 100}, "_latency_s": 2.0})
+    agent.account({"usage": {"output_tokens": 50}, "_latency_s": 1.0,
+                   "_timings": {"predicted_n": 50, "predicted_ms": 0}})
+    assert agent.turn_rate.label() == "avg 50.0 tok/s (incl. prefill)"
+    agent.turn_rate = runtime.TurnRate()
+    agent.account({"usage": {}, "_latency_s": 1.0})
+    assert agent.turn_rate.label() == ""
 
 
 def test_typing_while_the_model_works_is_delivered_at_its_next_step(tmp_path):

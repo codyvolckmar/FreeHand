@@ -1038,6 +1038,7 @@ class Chat:
         if msg.get("reasoning_details"):
             out["reasoning_details"] = msg["reasoning_details"]
         return {"output": out, "usage": self.usage(data.get("usage") or {}), "model": data.get("model"),
+                **({"_timings": data["timings"]} if isinstance(data.get("timings"), dict) else {}),
                 "status": "incomplete" if choice.get("finish_reason") == "length" else "completed",
                 "refusal": {"type": "refusal"} if msg.get("refusal") or choice.get("finish_reason") == "content_filter"
                 else None,
@@ -1064,6 +1065,7 @@ class Chat:
         reasoning_details: list[dict[str, Any]] = []
         calls: dict[int, dict[str, Any]] = {}
         usage: dict[str, Any] = {}
+        timings: dict[str, Any] = {}
         done = False
         started_reasoning = False
         refused = False
@@ -1083,6 +1085,8 @@ class Chat:
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]
+            if isinstance(chunk.get("timings"), dict):
+                timings = chunk["timings"]
             progress = chunk.get("prompt_progress")
             if prefill and not decoding and isinstance(progress, dict):
                 processed, total = progress.get("processed"), progress.get("total")
@@ -1140,6 +1144,7 @@ class Chat:
         if reasoning_details:
             msg["reasoning_details"] = reasoning_details
         return {"output": msg, "usage": self.usage(usage), "model": model,
+                **({"_timings": timings} if timings else {}),
                 "status": "incomplete" if finish == "length" else "completed",
                 "refusal": {"type": "refusal"} if refused or finish == "content_filter" else None,
                 "incomplete_details": {"reason": "length"} if finish == "length" else None}

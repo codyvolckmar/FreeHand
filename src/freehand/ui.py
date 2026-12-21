@@ -46,7 +46,8 @@ from rich.text import Text
 from freehand import (__version__, agents, brand, cli, connections, contextwindow, export, goalnotes, goals, hooks,
                       inputs, meter, selfupdate, session, style, telegram, tui, usercommands)
 from freehand.runtime import auth, providers
-from freehand.runtime.agent import GOAL_CREATED, Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
+from freehand.runtime.agent import (GOAL_CREATED, Agent, Cancelled, SessionBusy, TurnRate, image_mime, image_part,
+                                    plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -1704,10 +1705,12 @@ class Interactive:
         if output:
             bridge.reply("\n\n".join(output))
 
-    def telegram_turn_end(self, status: str, summary: str, elapsed: float = 0) -> None:
+    def telegram_turn_end(self, status: str, summary: str, elapsed: float = 0, rate: str = "") -> None:
         bridge = self.telegram_bridge
         if bridge is not None:
             receipt = f" · {tui.duration(elapsed)}" if elapsed else ""
+            if rate:
+                receipt += f" · {rate}"
             bridge.enqueue("turn_end", status=status, summary=summary, receipt=receipt)
 
     def open(self, session_dir: Path) -> None:
@@ -2048,7 +2051,15 @@ class Interactive:
         """The conversation so far, drawn as it looked live: each turn closed by its receipt ("Worked for …", as
         long as it took from your message to its last step), or by how it ended. The last REPLAY_STEPS steps, unless
         *every* (ctrl+o draws them all)."""
-        entries = [e for e in export.timeline(self.dir) if e["kind"] not in ("step", "shared", "refusal")]
+        entries = []
+        rate = None
+        for e in export.timeline(self.dir):
+            if e["kind"] == "user" and not e.get("queued"):
+                rate = e["rate"] = TurnRate()
+            elif e["kind"] == "step" and rate is not None:
+                rate.add(e)
+            if e["kind"] not in ("step", "shared", "refusal"):
+                entries.append(e)
         r = self.renderer
         self.hidden_steps = 0 if every else max(len(entries) - REPLAY_STEPS, 0)
         if self.hidden_steps:
@@ -2058,16 +2069,20 @@ class Interactive:
                 self.hidden_steps += 1
                 entries.pop(0)
         started = last = None
+        rate = None
 
         def close() -> None:
             if r.in_turn:
                 took = f"Worked for {tui.duration(last - started)}" if started and last and last >= started else "Done"
+                if rate is not None and (label := rate.label()):
+                    took += f" · {label}"
                 r.close_turn(Text.assemble(("✓ ", "ok"), (took, "dim")))
 
         for e in entries:
             if e["kind"] == "user" and not e.get("queued"):
                 close()
                 started = e.get("ts")
+                rate = e.get("rate")
             r.replay(e)
             last = e.get("ts") or (e.get("result") or {}).get("ts") or last
         r.end_group()
@@ -2863,6 +2878,7 @@ class Interactive:
         self.renderer.settle()
         self.renderer.close_line()
         elapsed = time.time() - t0
+        rate = self.agent.turn_rate.label()
         hooks.post_turn(self.dir, self.cwd, status, elapsed, int(self.agent.meta.get("turn", 0)),
                         str(self.agent.cfg.get("api_base") or ""))
         if status == "context_full":
@@ -2872,12 +2888,13 @@ class Interactive:
         elif status not in ("replied", "done"):
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
-            self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
+            receipt = f"Worked for {tui.duration(elapsed)}" + (f" · {rate}" if rate else "")
+            self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (receipt, "dim")))
             if not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
                 threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
         self.notify(elapsed, status)
-        self.telegram_turn_end(status, summary, elapsed)
+        self.telegram_turn_end(status, summary, elapsed, rate)
         window = self.agent.cfg.get("context_window")
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "

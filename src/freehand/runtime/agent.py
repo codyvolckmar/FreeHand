@@ -27,6 +27,7 @@ import getpass
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -70,7 +71,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.28"
+VERSION = "0.1.29"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -751,6 +752,28 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
+class TurnRate:
+    """Token-weighted throughput across the turn's completed model requests."""
+
+    def __init__(self) -> None:
+        self.tokens = 0
+        self.seconds = 0.0
+        self.decode_only = True
+
+    def add(self, sample: dict[str, Any]) -> None:
+        tokens, seconds = sample.get("rate_tokens"), sample.get("rate_seconds")
+        if type(tokens) is int and tokens > 0 and type(seconds) in (int, float) and 0 < seconds < math.inf:
+            self.tokens += tokens
+            self.seconds += seconds
+            self.decode_only = self.decode_only and sample.get("rate_decode") is True
+
+    def label(self) -> str:
+        if not self.seconds:
+            return ""
+        scope = "decode" if self.decode_only else "incl. prefill"
+        return f"avg {self.tokens / self.seconds:,.1f} tok/s ({scope})"
+
+
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -772,6 +795,7 @@ class Agent:
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
+        self.turn_rate = TurnRate()
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
@@ -1225,7 +1249,7 @@ class Agent:
         self.observe("transport_fallback", message=message, detail=detail[:2000])
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
-        t1 = now()
+        t1 = time.monotonic()
         self._req, self._summary = None, ""
         self._pending_summaries = []
         self._response_started = False
@@ -1233,11 +1257,11 @@ class Agent:
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
-            self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
+            self._outcome(False, latency_s=round(time.monotonic() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
             raise
-        out["_latency_s"] = now() - t1
+        out["_latency_s"] = time.monotonic() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1477,13 +1501,22 @@ class Agent:
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
         m["last_context_tokens"] = inp
         self.context_est = None
-        m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
+        latency = float(resp.get("_latency_s") or 0)
+        m["model_latency_s"] = round(m["model_latency_s"] + latency, 1)
+        # llama.cpp reports decoded token count and time separately from prompt evaluation. Other providers
+        # can still report a conservative rate using output usage and successful request latency.
+        timings = resp.get("_timings") or {}
+        n, ms = timings.get("predicted_n"), timings.get("predicted_ms")
+        decode = type(n) is int and n > 0 and type(ms) in (int, float) and 0 < ms < math.inf
+        rate = {"rate_tokens": n if decode else out, "rate_seconds": ms / 1000 if decode else latency,
+                "rate_decode": decode}
+        self.turn_rate.add(rate)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
-                     latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+                     latency_s=round(latency, 1), incomplete=resp.get("incomplete_details"), **rate)
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1788,6 +1821,7 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        self.turn_rate = TurnRate()
         if __package__ == "freehand.runtime":
             from freehand.local_inference import AccelerationConflict, accelerated
             try:

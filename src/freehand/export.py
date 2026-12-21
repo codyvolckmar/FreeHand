@@ -159,7 +159,9 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
                    "ts": ev.get("ts")}
         elif kind == "model_call":
-            yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
+            keys = ("model", "input_tokens", "cached_tokens", "output_tokens")
+            yield {"kind": "step", **{k: ev.get(k) for k in keys},
+                   **{k: ev[k] for k in ("rate_tokens", "rate_seconds", "rate_decode") if k in ev}}
     if pending:
         yield pending
 

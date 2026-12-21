@@ -120,7 +120,7 @@ class FakeAnthropic(_Server):
 
 class FakeChat(_Server):
     """Each script entry is a dict {"content": str, "tool_calls": [(name, args[, extra])], "reasoning": str,
-    "reasoning_details": list}, ("error", status, payload), ("json", entry), or a callable taking the request body."""
+    "reasoning_details": list, "timings": dict}, ("error", status, payload), ("json", entry), or a callable."""
 
     def __init__(self, script, usage=None):
         self.script = list(script)
@@ -144,7 +144,8 @@ class FakeChat(_Server):
                                           "function": {"name": t[0], "arguments": json.dumps(t[1])},
                                           **(t[2] if len(t) > 2 else {})}
                                          for n, t in enumerate(e["tool_calls"])]
-                send_json(handler, 200, {"model": body["model"], "usage": u, "choices": [
+                send_json(handler, 200, {"model": body["model"], "usage": u,
+                    **({"timings": e["timings"]} if "timings" in e else {}), "choices": [
                     {"index": 0, "message": msg, "finish_reason": "tool_calls" if e.get("tool_calls") else "stop"}]})
                 return
             chunks = []
@@ -166,6 +167,8 @@ class FakeChat(_Server):
             finish = entry.get("finish_reason", "tool_calls" if entry.get("tool_calls") else "stop")
             chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
             chunks.append({"choices": [], "usage": u, "model": body["model"]})
+            if "timings" in entry:
+                chunks[-1]["timings"] = entry["timings"]
             _sse(handler, [(None, c) for c in chunks] + [(None, "[DONE]")])
 
         super().__init__(respond)

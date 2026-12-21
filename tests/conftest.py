@@ -95,6 +95,7 @@ def isolated_home(tmp_path, monkeypatch):
     """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers)."""
     home = tmp_path / "freehand-home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))
+    monkeypatch.setenv("FREEHAND_LOCAL_INFERENCE", "ollama")  # no real GPU or Ollama discovery in offline tests
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON"):
         monkeypatch.delenv(key, raising=False)

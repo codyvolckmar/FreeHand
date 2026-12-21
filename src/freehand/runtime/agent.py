@@ -1779,6 +1779,13 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        if __package__ == "freehand.runtime":
+            from freehand.local_inference import accelerated
+            with accelerated(self):
+                return self._run_turn(interactive, checkpoint=checkpoint)
+        return self._run_turn(interactive, checkpoint=checkpoint)
+
+    def _run_turn(self, interactive: bool, *, checkpoint: dict[str, int] | None = None) -> tuple[str, str]:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         origin = checkpoint or {"turn": self.meta["turn"], "bash_calls": self.meta["bash_calls"]}
         empty_replies = 0

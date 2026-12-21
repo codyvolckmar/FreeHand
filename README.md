@@ -18,6 +18,11 @@ On first launch, choose whether to trust the folder, then select an Ollama model
 for new sessions. Use `/model` or Alt+P to switch models. A running Qwen4 Hyperdrive installation is detected
 automatically. Use `freehand login hyperdrive` to select it when another connection is already configured.
 
+On a workstation with a compatible `llama-server` and the Ollama GPU negotiator, Freehand automatically accelerates
+local GGUF models with n-gram speculative decoding for coding turns. It keeps the same Ollama model picker and
+uses the regular Ollama API when a compatible server or GPU lease is unavailable.
+[Local inference settings](docs/config.md#local-inference-acceleration)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-header-dark.svg?v=bold-2">

@@ -216,8 +216,10 @@ class Waterfall:
 
     def __init__(self, call: Callable[..., Any], chat_id: int, error_type: type[Exception],
                  draft_changed: Callable[[int | None], None] = lambda _: None,
-                 redact: Callable[[str], str] = lambda text: text) -> None:
+                 redact: Callable[[str], str] = lambda text: text,
+                 preview_call: Callable[..., Any] | None = None) -> None:
         self.call, self.chat_id, self.error_type = call, chat_id, error_type
+        self.preview_call = preview_call or call
         self.draft_changed = draft_changed
         self.redact = redact
         self.rich = True
@@ -241,10 +243,11 @@ class Waterfall:
                 return self.call("sendRichMessage", chat_id=self.chat_id,
                                  rich_message={"html": render_markdown(text)})
             except self.error_type as exc:
-                if getattr(exc, "code", None) not in (400, 404):
+                transient = getattr(exc, "transient", False) and getattr(exc, "code", None) != 429
+                if getattr(exc, "code", None) not in (400, 404) and not transient:
                     raise
-                if getattr(exc, "code", None) == 404:
-                    self.rich = False
+                if getattr(exc, "code", None) == 404 or transient:
+                    self.rich = self.rich_drafts = False
         try:
             return self.call("sendMessage", chat_id=self.chat_id, text=render_markdown(text, rich=False),
                              parse_mode="HTML", link_preview_options={"is_disabled": True})
@@ -315,30 +318,49 @@ class Waterfall:
             return
         if self.rich and self.rich_drafts and self.drafts:
             try:
-                self.call("sendRichMessageDraft", chat_id=self.chat_id, draft_id=self.draft_id,
-                          rich_message={"html": render_markdown(text)}, can_stop=True)
+                self.preview_call("sendRichMessageDraft", chat_id=self.chat_id, draft_id=self.draft_id,
+                                  rich_message={"html": render_markdown(text)}, can_stop=True)
                 self.last_preview, self.last_update = text, now
                 return
             except self.error_type as exc:
-                if getattr(exc, "code", None) not in (400, 404):
+                if self.preview_rate_limit(exc):
+                    return
+                if getattr(exc, "code", None) not in (400, 404) and not getattr(exc, "transient", False):
                     raise
                 self.rich_drafts = False
                 if getattr(exc, "code", None) == 404:
                     self.rich = False
         if self.drafts:
             try:
-                self.call("sendMessageDraft", chat_id=self.chat_id, draft_id=self.draft_id,
-                          text=render_markdown(text, rich=False), parse_mode="HTML", can_stop=True)
+                self.preview_call("sendMessageDraft", chat_id=self.chat_id, draft_id=self.draft_id,
+                                  text=render_markdown(text, rich=False), parse_mode="HTML", can_stop=True)
                 self.last_preview, self.last_update = text, now
                 return
             except self.error_type as exc:
-                if getattr(exc, "code", None) not in (400, 404):
+                if self.preview_rate_limit(exc):
+                    return
+                if getattr(exc, "code", None) not in (400, 404) and not getattr(exc, "transient", False):
                     raise
                 self.drafts = False
-        self._edit(text)
-        self.last_preview, self.last_update = text, now
+        try:
+            self._edit(text, preview=True)
+        except self.error_type as exc:
+            if self.preview_rate_limit(exc):
+                return
+            if not getattr(exc, "transient", False):
+                raise
+            self.last_update = time.monotonic()
+        else:
+            self.last_preview, self.last_update = text, now
 
-    def _edit(self, text: str) -> None:
+    def preview_rate_limit(self, exc: Exception) -> bool:
+        if getattr(exc, "code", None) == 429:
+            self.last_update = time.monotonic() + (getattr(exc, "retry_after", None) or 1)
+            return True
+        return False
+
+    def _edit(self, text: str, *, preview: bool = False) -> None:
+        call = self.preview_call if preview else self.call
         text = self.redact(text)
         html = render_markdown(text, rich=False)
         fields = {"chat_id": self.chat_id, "text": html, "parse_mode": "HTML",
@@ -347,7 +369,7 @@ class Waterfall:
         if self.message_id is not None:
             fields["message_id"] = self.message_id
         try:
-            result = self.call(method, **fields)
+            result = call(method, **fields)
         except self.error_type as exc:
             if getattr(exc, "code", None) != 400:
                 raise
@@ -355,7 +377,7 @@ class Waterfall:
                 return
             fields.pop("parse_mode", None)
             fields["text"] = text
-            result = self.call(method, **fields)
+            result = call(method, **fields)
         if self.message_id is None and isinstance(result, dict):
             self.message_id = result.get("message_id")
 

@@ -103,7 +103,7 @@ def key_target(args: argparse.Namespace) -> tuple[str, str | None, str] | None:
 
 def save_key(label: str, provider: str | None, name: str, key: str, default: bool = False,
              service: str | None = None, places: dict[str, str] | None = None,
-             model: str | None = None) -> tuple[list[str], bool]:
+             model: str | None = None, auth_mode: str | None = None) -> tuple[list[str], bool]:
     """Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential there is or
     *default* is set, make its provider (and service preset) the one new sessions use. Returns what to tell the
     person, and whether another provider/service is still the default."""
@@ -117,6 +117,8 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     if provider is None:
         return said + [f'Name it in the settings that use it: "api_key_env": "{name}".'], False
     extra = session.service_settings(service or "", places, model)
+    if auth_mode:
+        extra.update(auth=auth_mode, api_key_env=name)
     settings = session.with_default_connection(session.load_settings())
     current = settings.get("provider") or providers.RESPONSES
     same_service = current == provider and all(settings.get(k) == v for k, v in extra.items() if k != "model")

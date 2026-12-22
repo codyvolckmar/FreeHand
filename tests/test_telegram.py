@@ -130,6 +130,117 @@ def test_legacy_telegram_uses_one_edited_message_when_drafts_unavailable():
     assert "One two" in calls[-1][1]["text"]
 
 
+def test_rich_transport_resets_fall_back_without_losing_the_answer():
+    calls = []
+
+    def send(method, **fields):
+        calls.append((method, fields))
+        if method in ("sendRichMessageDraft", "sendRichMessage"):
+            raise telegram.TelegramError("ConnectionResetError", transient=True)
+        return {"message_id": 42}
+
+    water = Waterfall(send, 91, telegram.TelegramError)
+    water.append("answer", "**First**")
+    water.tick(force=True)
+    water.append("answer", " second")
+    water.tick(force=True)
+    water.flush()
+    assert any(method == "sendMessageDraft" and "First" in args["text"] for method, args in calls)
+    assert [args["text"] for method, args in calls if method == "sendMessage"] == ["<b>First</b> second"]
+    assert not water.rich and not water.rich_drafts
+
+
+def test_reset_https_connection_is_retryable_and_credential_safe(monkeypatch):
+    class Connection:
+        def request(self, *args, **kwargs):
+            raise ConnectionResetError("fixture transport reset " + FAKE_KEY)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(telegram.http.client, "HTTPSConnection", lambda *_args, **_kwargs: Connection())
+    with pytest.raises(telegram.TelegramError) as caught:
+        telegram.BotAPI(FAKE_KEY).call("sendRichMessageDraft", chat_id=91)
+    assert caught.value.transient and FAKE_KEY not in str(caught.value)
+
+
+def test_bot_api_reuses_healthy_connections_and_replaces_a_reset_socket(monkeypatch):
+    connections = []
+
+    class Response:
+        status = 200
+
+        def read(self, _size):
+            return b'{"ok":true,"result":true}'
+
+    class Connection:
+        sock = None
+
+        def __init__(self, *_args, **_kwargs):
+            self.failed = self.closed = False
+            connections.append(self)
+
+        def request(self, *_args, **_kwargs):
+            if self.failed:
+                raise ConnectionResetError()
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(telegram.http.client, "HTTPSConnection", Connection)
+    api = telegram.BotAPI(FAKE_KEY)
+    try:
+        assert api.call("getMe") and api.call("getMe")
+        assert len(connections) == 1
+        connections[0].failed = True
+        with pytest.raises(telegram.TelegramError):
+            api.call("getMe")
+        assert connections[0].closed and api.call("getMe")
+        assert len(connections) == 2
+    finally:
+        api.close()
+    assert connections[1].closed
+
+
+def test_bridge_retries_transient_output_and_falls_back_to_plain_messages(tmp_path):
+    store = telegram.Pairings(tmp_path)
+    record, code = store.pair("s", str(tmp_path), FAKE_KEY, BOT)
+    assert store.claim("s", record["generation"], message(1, code))[0] == "paired"
+    record = store.get("s")
+    notices, attempts = [], []
+
+    class ResetBot(FakeBot):
+        def call(self, method, **fields):
+            attempts.append(method)
+            if method in ("sendRichMessageDraft", "sendRichMessage"):
+                raise telegram.TelegramError("ConnectionResetError", transient=True)
+            if method == "sendMessage" and attempts.count(method) == 1:
+                raise telegram.TelegramError("ConnectionResetError", transient=True)
+            return super().call(method, **fields)
+
+    bot = ResetBot(FAKE_KEY)
+    bridge = telegram.Bridge(store, "s", record, lambda *_: None, lambda _, text: notices.append(text), api=bot)
+    try:
+        bridge.start()
+        bridge.enqueue("model_call")
+        bridge.enqueue("stream", event="response.reasoning_summary_text.delta", data={"delta": "Thinking live"})
+        bridge.enqueue("stream", event="response.reasoning_summary_part.done", data={})
+        bridge.enqueue("stream", event="response.output_text.delta", data={"delta": "Final answer"})
+        bridge.enqueue("stream", event="response.completed", data={})
+        bridge.enqueue("turn_end", status="replied", summary="Final answer")
+        wait_until(lambda: bot.sent("Turn complete"), what="successful compatible delivery")
+        assert bot.sent("Thinking live") and bot.sent("Final answer")
+        assert attempts.count("sendRichMessageDraft") == 3 and attempts.count("sendRichMessage") == 3
+        assert not any("Telegram output:" in notice for notice in notices)
+        messages = [fields["text"] for method, fields in bot.calls if method == "sendMessage"]
+        assert sum("Final answer" in text for text in messages) == 1
+    finally:
+        bridge.close()
+
+
 def test_tool_output_streams_with_private_values_hidden(tmp_path):
     calls = []
     def send(method, **fields):

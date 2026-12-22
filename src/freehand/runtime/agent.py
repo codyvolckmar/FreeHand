@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import getpass
 import hashlib
@@ -71,7 +72,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.30"
+VERSION = "0.1.31"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -1020,7 +1021,18 @@ class Agent:
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
-    def switch_api(self, model: str, provider: str, **settings: Any) -> None:
+    def reset_provider(self) -> None:
+        previous = self.provider
+        if hasattr(previous, "close"):
+            previous.close()
+        self.provider = _providers.get(self.cfg.get("provider"))
+        self._ws_off = False
+        self._no_stream_options = False
+        self._no_prefill_endpoint = None
+        self.load_prompt()
+
+    def switch_api(self, model: str, provider: str, *, session_config: dict[str, Any] | None = None,
+                   **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
@@ -1030,21 +1042,32 @@ class Agent:
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
+        changed = old != provider or previous != model or (session_config is not None and any(
+            self.cfg.get(k) != session_config.get(k) for k in ("api_base", "api_key_env", "auth", "connection_id")))
+        if session_config is not None:
+            if old == provider and changed:
+                items = copy.deepcopy(items)
+                self.provider.strip_reasoning(items)
+            # A connection switch is a deliberate session config edit. Persist it before replacing the provider.
+            write_json(self.h / "config.json", session_config)
+            self.cfg = {**DEFAULT_CONFIG, **session_config}
+        else:
+            self.cfg.update(model=model, provider=provider, **settings)
         self.items = items
-        self.cfg.update(model=model, provider=provider, **settings)
-        if hasattr(self.provider, "close"):
-            self.provider.close()
-        self.provider = _providers.get(provider)
-        self.load_prompt()                               # the image note names the new format
+        self.reset_provider()                            # the image note names the new format
         self.request_ends = []
         self.edited_pending = False
-        if before:
+        self.context_est = None
+        if before and changed:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
                               f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
                               f"not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
+        if session_config is not None:
+            self.meta["connection_revision"] = uuid.uuid4().hex
+        if (before and changed) or session_config is not None:
             self.save_transcript()
             self.save_meta()
 
@@ -1169,6 +1192,14 @@ class Agent:
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
         disk = read_json(self.state_dir / "meta.json", None)
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
+        connection_changed = (isinstance(disk, dict)
+                              and disk.get("connection_revision") != self.meta.get("connection_revision"))
+        if connection_changed:
+            self.load_state()
+            self.load_config()
+            self.reset_provider()
+            self.context_est = None
+            return True
         if not theirs or theirs == self.transcript_sha:
             return False
         try:
@@ -1746,11 +1777,7 @@ class Agent:
         resumed = self.load_state()
         self.state_loaded = True
         self.load_config()
-        previous = getattr(self, "provider", None)
-        if hasattr(previous, "close"):
-            previous.close()
-        self.provider = _providers.get(self.cfg.get("provider"))
-        self.load_prompt()
+        self.reset_provider()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         if resumed:
             self.repair_tool_pairs()

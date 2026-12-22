@@ -123,7 +123,7 @@ sharing.
 | `/goal budget N` | set the total number of automatic turns available to the goal |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
 | `/mcp` | your MCP servers; pick one to list its tools (`/mcp NAME`) |
-| `/login` | continue with ChatGPT or paste an API key (typed unseen) |
+| `/login` | sign in from a provider picker or use `/login SERVICE` to switch directly |
 | `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
 
@@ -132,6 +132,17 @@ startup; run `/theme auto` again to request a fresh background reading. Explicit
 fixed. If the terminal does not answer a fresh query, the current palette stays in use.
 
 A word after `/` that is no command is not sent to the model: Freehand says so and offers the closest one.
+
+### Switch providers inside a session
+
+Run `/login openrouter` from the prompt, paste your API key into the hidden field if needed, and choose a model.
+The current conversation switches to that connection, and Freehand remembers it for new sessions. Use the same
+command again to reuse the saved credential and model, or `/login openrouter --replace` to enter a new key.
+This also works for `/login anthropic`, `/login openai`, `/login gemini`, `/login deepseek`, `/login kimi`,
+`/login chatgpt`, `/login copilot`, `/login ollama`, and the other built-in service presets.
+`/login` still opens the provider picker. When a different model API requires another transcript format, Freehand
+converts the conversation and leaves earlier provider-specific reasoning out of subsequent requests.
+Telegram-connected sessions can complete the same login flow using the bot's prompts.
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
@@ -154,6 +165,8 @@ arrive. Telegram rich messages support Markdown headings, lists, tables, links a
 versions use formatted messages and live edits. Photos, documents, audio, video and other media can be sent to the
 session. Telegram prompts
 appear in the terminal with a blue Telegram marker, and prompts received during an active turn are queued.
+Transient delivery errors are retried in the background. If rich messages repeatedly fail, Freehand switches to
+compatible formatted messages and live edits for that connection.
 Send `/help` for commands, `/status` to inspect the session or `/stop` to interrupt a turn. Slash commands use the
 same command handler as the terminal. Reply with a number or text when a command presents a picker or asks a question.
 `/update` updates and restarts the linked session, and `/context` and `/export` send session files to Telegram.

@@ -74,7 +74,7 @@ Freehand uses Ollama at `http://localhost:11434/v1` when there is no configured 
 | ChatGPT plan | `freehand login --default` |
 | OpenAI API key | `freehand login openai --default` |
 | Anthropic API key | `freehand login anthropic --default` |
-| OpenRouter (hundreds of models, one key) | `/login`, then **Paste an OpenRouter API key**: the key, then a model to pick. Or `freehand login openrouter --default` |
+| OpenRouter (hundreds of models, one key) | `/login openrouter` in the current session, or `freehand login openrouter --default` |
 | GitHub Copilot | Install the SDK and run `freehand login copilot --default`. [Copilot setup](docs/copilot.md) |
 | OpenAI-compatible service | Set the endpoint and model in Settings. [Gateway setup](docs/gateway.md) |
 

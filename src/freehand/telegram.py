@@ -13,6 +13,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import ssl
 import stat
 import threading
 import time
@@ -40,10 +41,12 @@ FIELD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 
 
 class TelegramError(ValueError):
-    def __init__(self, message: str, code: int | None = None, retry_after: float | None = None):
+    def __init__(self, message: str, code: int | None = None, retry_after: float | None = None,
+                 *, transient: bool = False):
         super().__init__(message)
         self.code = code
         self.retry_after = retry_after
+        self.transient = transient or code in (408, 429) or (code is not None and 500 <= code < 600)
 
 
 class RemoteInteraction(TelegramError):
@@ -66,6 +69,7 @@ class BotAPI:
         self.token = token
         self.lock = threading.Lock()
         self.connections: set[http.client.HTTPSConnection] = set()
+        self.thread_connections = threading.local()
         self.closed = False
 
     def call(self, method: str, **fields: Any) -> Any:
@@ -75,11 +79,18 @@ class BotAPI:
         if not METHOD.fullmatch(method):
             raise TelegramError("Invalid Bot API method name.")
         timeout = 120 if uploads else POLL_SECONDS + 8 if method == "getUpdates" else 12
-        conn = http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
+        # Reuse HTTPS connections on each worker. Token streaming need not create a new TLS session per draft.
+        cached = getattr(self.thread_connections, "by_timeout", None)
+        if cached is None:
+            self.thread_connections.by_timeout = cached = {}
         with self.lock:
             if self.closed:
                 raise TelegramError("Telegram connection closed.")
-            self.connections.add(conn)
+            conn = cached.get(timeout)
+            if conn is None:
+                conn = cached[timeout] = http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
+                self.connections.add(conn)
+        reusable = False
         try:
             path = f"/bot{self.token}/{method}"
             if uploads:
@@ -94,6 +105,7 @@ class BotAPI:
             answer = json.loads(raw)
             if not isinstance(answer, dict):
                 raise TelegramError("Telegram returned invalid response data.")
+            reusable = True
             if not answer.get("ok") or response.status != 200:
                 description = str(answer.get("description") or "Telegram request failed")
                 description = description.replace(self.token, "[hidden]")
@@ -105,11 +117,15 @@ class BotAPI:
             raise
         except (OSError, http.client.HTTPException, ValueError, TypeError) as exc:
             # Never put an exception containing the credential-bearing HTTPS request path in the conversation.
-            raise TelegramError(f"Telegram {method} failed ({type(exc).__name__}).") from None
+            transient = (isinstance(exc, (OSError, http.client.HTTPException, json.JSONDecodeError))
+                         and not isinstance(exc, ssl.SSLCertVerificationError))
+            raise TelegramError(f"Telegram {method} failed ({type(exc).__name__}).", transient=transient) from None
         finally:
-            conn.close()
-            with self.lock:
-                self.connections.discard(conn)
+            if not reusable:
+                conn.close()
+                cached.pop(timeout, None)
+                with self.lock:
+                    self.connections.discard(conn)
 
     @staticmethod
     def multipart(conn: http.client.HTTPSConnection, path: str, fields: dict[str, Any],
@@ -197,6 +213,7 @@ class BotAPI:
                         import socket
                         conn.sock.shutdown(socket.SHUT_RDWR)
                 conn.close()
+            self.connections.clear()
 
     def identify(self) -> dict:
         bot = self.call("getMe")
@@ -292,8 +309,8 @@ class Pairings:
         if isinstance(message, dict) and isinstance(message.get("text"), str):
             from freehand import mcp
             text = message["text"].strip()
-            if mcp.registration_prompt(text) is not None or (text.startswith("/telegram ") and any(
-                    TOKEN.fullmatch(word) for word in text.split())):
+            if text.startswith("/login ") or mcp.registration_prompt(text) is not None or (
+                    text.startswith("/telegram ") and any(TOKEN.fullmatch(word) for word in text.split())):
                 update = {**update, "message": {**message, "text": "[Credential registration hidden]"}}
         text = json.dumps(update, ensure_ascii=False, indent=2).replace(record["token"], "[Telegram token hidden]")
         auth.Store(directory)._write_private(directory / f"{update['update_id']}.json", text + "\n")
@@ -479,13 +496,16 @@ class Bridge:
     def reply_now(self, text: str) -> None:
         """Send the final command result before a restart closes the outbound worker."""
         try:
-            Waterfall(self.api_send, self.record["chat_id"], TelegramError, redact=self.mask_text).send(text)
+            def deliver(method: str, **fields: Any) -> Any:
+                return self.api_send(method, max_attempts=3, **fields)
+            Waterfall(deliver, self.record["chat_id"], TelegramError, redact=self.mask_text).send(text)
         except (OSError, ValueError) as exc:
             if not self.stopped.is_set():
                 self.notice(self, f"Telegram output: {self.safe_error(exc)}")
 
     def poll(self) -> None:
         error = ""
+        failures = 0
         menu_set = False
         try:
             while not self.stopped.is_set():
@@ -510,6 +530,7 @@ class Bridge:
                     if error:
                         self.notice(self, "Telegram connection restored.")
                         error = ""
+                    failures = 0
                     for update in updates:
                         if self.stopped.is_set():
                             return
@@ -556,10 +577,13 @@ class Bridge:
                     if self.paused.is_set():
                         continue
                     text = self.safe_error(exc)
-                    if text != error:
+                    failures += 1
+                    transient = isinstance(exc, TelegramError) and exc.transient
+                    if (not transient or failures >= 3) and text != error:
                         self.notice(self, f"Telegram connection: {text} Reconnecting automatically.")
                         error = text
-                    self.stopped.wait(max(2, min(60, getattr(exc, "retry_after", None) or 5)))
+                    delay = min(15, 0.5 * 2 ** min(failures - 1, 5)) if transient else 5
+                    self.stopped.wait(max(delay, getattr(exc, "retry_after", None) or 0))
         finally:
             self.stopped.set()
             self.api.close()
@@ -576,18 +600,39 @@ class Bridge:
     def safe_error(self, exc: BaseException) -> str:
         return str(exc).replace(str(self.record.get("token") or "secret-not-present"), "[hidden]")[:300]
 
-    def api_send(self, method: str, **fields: Any) -> Any:
+    def api_send(self, method: str, *, preview: bool = False, max_attempts: int | None = None, **fields: Any) -> Any:
         # Validate the binding before every message so reset/release cannot keep sending to the previous admin.
-        for _ in range(4):
+        # Drafts are replaceable. A committed message must survive an outage, with the sender isolated from the model.
+        rich = method in ("sendRichMessage", "sendRichMessageDraft")
+        limit = max_attempts if max_attempts is not None else 3 if rich or preview else None
+        failures = 0
+        reported = False
+        while True:
             record = self.live_record()
             if record is None or record.get("chat_id") != fields.get("chat_id") or not record.get("admin_id"):
                 raise TelegramError("Telegram pairing was released.")
             try:
-                return self.api.call(method, **fields)
+                result = self.api.call(method, **fields)
+                if reported:
+                    self.notice(self, "Telegram message delivery restored.")
+                return result
             except TelegramError as exc:
-                if exc.code != 429 or self.stopped.wait(min(60, exc.retry_after or 1)):
+                if not exc.transient:
                     raise
-        raise TelegramError("Telegram rate limit persisted.")
+                failures += 1
+                bounded = limit is not None and (preview or max_attempts is not None or exc.code != 429)
+                if bounded and failures >= limit:
+                    raise
+                if not reported and not bounded and failures >= 3:
+                    self.notice(self, "Telegram message delivery temporarily interrupted. Retrying automatically.")
+                    reported = True
+                delay = min(30, 0.25 * 2 ** min(failures - 1, 7))
+                if exc.retry_after is not None:
+                    if max_attempts is not None and exc.retry_after > 5:
+                        raise
+                    delay = max(delay, exc.retry_after)
+                if self.stopped.wait(delay):
+                    raise
 
     def send(self) -> None:
         waterfall: Waterfall | None = None
@@ -603,8 +648,11 @@ class Bridge:
                 if self.stopped.is_set() or not self.paired:
                     continue
                 if waterfall is None:
+                    def preview(method: str, **fields: Any) -> Any:
+                        return self.api_send(method, preview=True, **fields)
                     waterfall = Waterfall(self.api_send, self.record["chat_id"], TelegramError,
-                                          lambda value: setattr(self, "active_draft", value), self.mask_text)
+                                          lambda value: setattr(self, "active_draft", value), self.mask_text,
+                                          preview_call=preview)
                 # Do not transmit a bot credential even if an accidental command or tool result prints it.
                 def redact(value: Any) -> Any:
                     if isinstance(value, str):

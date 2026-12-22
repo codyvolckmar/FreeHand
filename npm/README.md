@@ -16,6 +16,9 @@ Choose an installed model on the first run. Freehand remembers it for new sessio
 `freehand models` to list models from the terminal. A running Qwen4 Hyperdrive installation is detected and
 registered automatically; `freehand login hyperdrive` makes it the default connection.
 
+Inside a session, run `/login openrouter`, `/login anthropic`, `/login openai`, `/login ollama` or another supported
+service to sign in and switch the current conversation. Saved credentials can be reused.
+
 With a compatible llama-server and Ollama GPU negotiator, local GGUF models automatically use n-gram
 speculative decoding when a GPU scope is available. Set `FREEHAND_LOCAL_INFERENCE=ollama` to use regular Ollama.
 [Local acceleration settings](https://github.com/robit-man/FreeHand/blob/main/docs/config.md#local-inference-acceleration)

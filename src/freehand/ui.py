@@ -79,7 +79,7 @@ COMMAND_GROUPS = [
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
     ("Setup", {
-        "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
+        "/login": "sign in or switch providers · /login openrouter, anthropic, openai, ollama…",
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "list MCP tools or register an endpoint",
         "/memory": "read or review local memory revisions",
@@ -95,6 +95,7 @@ COMMAND_GROUPS = [
 ]
 COMMANDS = {name: about for _, group in COMMAND_GROUPS for name, about in group.items()}
 NEEDS_ARG = {"/rename"}
+LOGIN_SERVICES = ("chatgpt", "ollama", "hyperdrive", "copilot", *cli.KEY_SERVICES, *cli.GOOGLE_SERVICES)
 TELEGRAM_EVENT = "\x00freehand-telegram-event"
 SCROLLBACK_LINES = 5000                   # of the conversation, written to the terminal on leaving the full screen
 # the words other coding agents use for these, so that habit does not end in "no command"; not in the menu
@@ -1971,6 +1972,10 @@ class Interactive:
             return ""
         if text.strip().startswith("/telegram ") and any(telegram.TOKEN.fullmatch(word) for word in text.split()):
             return ""
+        if text.strip().startswith("/login "):
+            words = text.strip().lower().split()[1:]
+            if words[0] not in LOGIN_SERVICES or words[1:] not in ([], ["--replace"]):
+                return ""
         from freehand import mcp
         if mcp.registration_prompt(text) is not None:
             return ""
@@ -2372,6 +2377,10 @@ class Interactive:
         if stripped.startswith("/") and cmd in COMMANDS:
             shown = "/telegram [token hidden]" if cmd == "/telegram" and any(
                 telegram.TOKEN.fullmatch(word) for word in stripped.split()) else stripped
+            if cmd == "/login" and len(stripped.split()) > 1:
+                words = stripped.lower().split()[1:]
+                valid = words[0] in LOGIN_SERVICES and words[1:] in ([], ["--replace"])
+                shown = "/login " + " ".join(words) if valid else "/login [arguments hidden]"
             self.renderer.command(shown, **({"source": source} if source else {}))
             if self.busy and cmd not in self.BUSY_OK:
                 # it cannot run mid-turn; back in the input, Enter runs it once the model is done
@@ -2833,7 +2842,8 @@ class Interactive:
     def send(self, text: str | None, images: list[tuple[str, bytes]] | None = None,
              *, goal: goals.Goal | None = None, source: str | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        if self.agent.sync():               # turns run meanwhile by another Freehand on this session come first
+            self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         bash_calls = self.agent.meta["bash_calls"]
         if text is None:
             bash_calls = self.agent.meta.get("update_checkpoint", {}).get("bash_calls", bash_calls)
@@ -3560,7 +3570,10 @@ class Interactive:
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":
-            self.login()
+            if arg:
+                self.login(arg)
+            else:
+                self.login()
         elif cmd == "/logout":
             self.logout()
         elif cmd == "/mcp":
@@ -3588,22 +3601,30 @@ class Interactive:
         return {k: self.agent.cfg.get(k) for k in PERMISSION_KEYS if k in self.agent.cfg}
 
     # ---- signing in and out ---------------------------------------------------------------------------------------- #
-    def login(self) -> bool:
+    def login(self, arg: str = "") -> bool:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
+        if arg:
+            return self.login_direct(arg)
         missing = session.credentials_problem(self.agent.cfg) is not None
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
                 ("Paste an OpenRouter API key", "one key for hundreds of models: Claude, GPT, Gemini, Qwen…"),
                 ("Another service: DeepSeek, Gemini, Kimi…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+                ("Connect to Ollama", "your installed local models; no API key"),
+                ("Connect to Hyperdrive", "a running local Qwen4 Hyperdrive server")]
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
+        if pick in (6, 7):
+            return self.login_direct("ollama" if pick == 6 else "hyperdrive")
         if pick == 3:
             if self.login_key("openrouter", default=True):
                 self.pick_service_model("openrouter")
+                if not missing:
+                    return self.use_default_connection()
             ready = self.adopt_credentials()
             if not ready and not missing:
                 self.say("New sessions use OpenRouter: /new starts one here.", "dim")
@@ -3620,9 +3641,11 @@ class Interactive:
                 return not missing
             if got < len(other):
                 if other[got] in cli.GOOGLE_SERVICES:
-                    self.login_google(other[got])
+                    signed = self.login_google(other[got])
                 else:
-                    self.login_key(other[got], default=True)
+                    signed = self.login_key(other[got], default=True)
+                if signed and not missing:
+                    return self.use_default_connection()
                 return self.adopt_credentials()
             self.say("A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in "
                      f"{short_path(session.settings_path())}: \"api_base\" and \"provider\", or \"gateway\" for one "
@@ -3630,30 +3653,150 @@ class Interactive:
                      f"How to: docs/gateway.md · {GATEWAY_DOC}")
             return not missing
         if pick == 5:
-            import argparse
-            from freehand.runtime import copilot
-            # The question `freehand login copilot` asks, put before any device code is shown.
-            if self.select("Keep the GitHub sign-in in a file?", [("Continue", "shows a GitHub device code next"),
-                                                                 ("Cancel", "nothing is saved")],
-                           filterable=False, subtitle=copilot.storage_notice()) == 0:
-                bridge = self.telegram_bridge if getattr(self, "telegram_capture", None) is not None else None
-                args = argparse.Namespace(no_browser=bridge is not None, default=True, allow_plaintext=True)
-                if bridge is not None:
-                    self.wait("Waiting for GitHub Copilot sign-in", lambda: cli.login_copilot(args, tell=bridge.reply))
-                else:
-                    cli.login_copilot(args)
-            else:
-                self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
+            if Interactive.login_copilot(self) and not missing:
+                return self.use_default_connection()
         elif pick == 0:
-            self.login_chatgpt()
+            if self.login_chatgpt():
+                session.set_default_provider(providers.RESPONSES, {"auth": "chatgpt"})
+                if not missing:
+                    return self.use_default_connection()
         elif pick in (1, 2):
-            self.login_key(("openai", "anthropic")[pick - 1])
+            service = ("openai", "anthropic")[pick - 1]
+            if self.login_key(service) and not missing:
+                default = session.with_default_connection(session.load_settings())
+                if default.get("provider") == cli.KEY_SERVICES[service][1]:
+                    return self.use_default_connection()
         ready = self.adopt_credentials() if pick is not None else not missing
         if missing and not ready:
             self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
         return ready
 
-    def login_chatgpt(self) -> None:
+    def login_direct(self, arg: str) -> bool:
+        """Select and authenticate a connection by service name, then use it in the live conversation."""
+        words = arg.lower().split()
+        service = words[0]
+        replace = words[1:] == ["--replace"]
+        if service not in LOGIN_SERVICES or (len(words) > 1 and not replace):
+            self.say("Use /login SERVICE [--replace]. Services: " + ", ".join(LOGIN_SERVICES), "dim")
+            return False
+        try:
+            if service in cli.KEY_SERVICES:
+                if not self.login_key(service, default=True, direct=True, replace=replace):
+                    return False
+            elif service in cli.GOOGLE_SERVICES:
+                if not self.login_google(service):
+                    return False
+            elif service == "ollama":
+                session.set_default_provider(providers.CHAT, session.service_settings(service))
+            elif service == "hyperdrive":
+                from freehand import local_services
+                local_services.register_hyperdrive(make_default=True)
+            elif service == "chatgpt":
+                if (replace or not auth.Store().has_login()) and not self.login_chatgpt():
+                    return False
+                session.set_default_provider(providers.RESPONSES, {"auth": "chatgpt"})
+            else:
+                from freehand.runtime import copilot
+                if replace or not copilot.ready():
+                    if not self.login_copilot():
+                        return False
+                session.set_default_provider(providers.COPILOT)
+            label = session.SERVICES.get(service, {}).get("label") or {"chatgpt": "ChatGPT",
+                    "copilot": "GitHub Copilot", "hyperdrive": "Hyperdrive"}.get(service, service)
+            return self.use_default_connection(pick_model=not session.SERVICES.get(service, {}).get("deployment"),
+                                               label=label)
+        except (OSError, ValueError, SessionBusy) as exc:
+            self.say(str(exc), "warn")
+            return False
+
+    def login_copilot(self) -> bool:
+        import argparse
+        from freehand.runtime import copilot
+        if self.select("Keep the GitHub sign-in in a file?", [("Continue", "shows a GitHub device code next"),
+                       ("Cancel", "nothing is saved")], filterable=False, subtitle=copilot.storage_notice()) != 0:
+            self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
+            return False
+        bridge = self.telegram_bridge if getattr(self, "telegram_capture", None) is not None else None
+        args = argparse.Namespace(no_browser=bridge is not None, default=True, allow_plaintext=True)
+        if bridge is not None:
+            done, rc = self.wait("Waiting for GitHub Copilot sign-in",
+                                 lambda: cli.login_copilot(args, tell=bridge.reply))
+            return bool(done and rc == 0)
+        return cli.login_copilot(args) == 0
+
+    def use_default_connection(self, *, pick_model: bool = False, label: str = "") -> bool:
+        """Apply the selected connection to this conversation while preserving its working/session settings."""
+        config = session.new_config(self.cwd, interactive=True)
+        if pick_model or not config.get("model"):
+            model = self.choose_connection_model(config, label or connections.label(config))
+            if not model:
+                self.say("No model selected. Run /login again to complete the connection.", "warn")
+                return False
+            session.save_session_setting(config, "model", model)
+            config["model"] = model
+            if config.get("gateway"):
+                config.update(session.gateway_route(model, config["gateway"]))
+            config.update(session.model_changes(config, model))
+        provider = config["provider"]
+        problem = session.credentials_problem(config)
+        if problem:
+            self.say(problem, "warn")
+            return False
+        keys = {*session.CONNECTION_SETTINGS, "connection_id", "model_defaults", "accounts", "pricing_per_token"}
+        try:
+            with self.agent._session_lock():
+                self.agent.sync()
+                saved = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+                updated = {k: v for k, v in saved.items() if k not in keys}
+                updated.update({k: v for k, v in config.items() if k in keys})
+                self.agent.switch_api(config["model"], provider, session_config=updated)
+        except (OSError, ValueError, SessionBusy) as exc:
+            self.say(f"Connection saved. Could not switch this session: {exc}", "warn")
+            return False
+        for key in keys:
+            self.overrides.pop(key, None)
+        self.model_cache.clear()
+        self.context_estimate = None
+        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+        self.say(f"This session now uses {config['model']} ({label or connections.label(config)}).", "ok")
+        return True
+
+    def choose_connection_model(self, config: dict, label: str) -> str | None:
+        current = str(config.get("model") or "")
+        models = connections.saved_models(config)
+        if models is None:
+            try:
+                key = (providers.api_key(config.get("api_key_env"))
+                       if config.get("auth") not in ("none", "google", "chatgpt") else None)
+                if config.get("provider") == providers.CHAT and key and not config.get("gateway"):
+                    done, listed = self.wait(f"Listing {label} models", lambda: session.refresh_models(
+                        key, config["api_base"], providers.CHAT, timeout=8))
+                    models = [m["slug"] for m in listed if m.get("slug")] if done else []
+                else:
+                    done, listed = self.wait(f"Listing {label} models", lambda: list_models(config))
+                    models = list(listed) if done else []
+                if not done:
+                    return current or None
+            except Exception as exc:  # noqa: BLE001 -- model discovery is optional for a known model ID
+                code, detail = connections.discovery_error(exc)
+                self.say(detail, "warn")
+                if code == "unauthorized":
+                    self.say("Use /login SERVICE --replace to enter a different API key.", "dim")
+                    return None
+                models = []
+        if models:
+            cache = session.models_cache().get("models") or {}
+            rows = []
+            for name in models:
+                window = session.context_window(name, cache=cache)
+                rows.append((name, tui.window_text(window) + " context" if window else ""))
+            pick = self.select(f"{label} model", rows, initial=models.index(current) if current in models else 0,
+                               subtitle="Choose the model for this conversation and new sessions · Esc keeps default",
+                               typed=("Use “{}”", "a model ID the service did not list"))
+            return pick if isinstance(pick, str) else models[pick] if pick is not None else current or None
+        return self.ask(f"{label} model", "Enter a model ID.", default=current) or current or None
+
+    def login_chatgpt(self) -> bool:
         store = auth.Store()
         hint = cli.remote_sign_in()
         bridge = self.telegram_bridge if getattr(self, "telegram_capture", None) is not None else None
@@ -3680,19 +3823,20 @@ class Interactive:
                                                      open_browser=(lambda url: None) if hint else None))
         except auth.AuthError as exc:
             self.say(f"Sign-in failed: {exc}", "err")
-            return
+            return False
         if not done:
             self.say("Stopped waiting for the browser; nothing was changed.", "dim")
-            return
+            return False
         acct, first = got
         if not acct.get("plan_usage"):
             self.say("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. "
                      "/login again and allow it, or save an API key.", "warn")
-            return
+            return False
         self.say(f"Signed in with ChatGPT as {acct.get('email') or acct.get('subject')}.", "ok")
         if first:
             self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
                      f"usage. Manage usage: {auth.USAGE_URL}", "bold")
+        return True
 
     def ask_places(self, service: str, label: str) -> dict[str, str] | None:
         """What the service's address leaves open (a region, a resource, a project); None when the person stops or
@@ -3712,24 +3856,25 @@ class Interactive:
                 return None
         return places
 
-    def login_google(self, service: str) -> None:
+    def login_google(self, service: str) -> bool:
         """Point new sessions at a Vertex AI service: only its project is asked for, as requests are signed with the
         person's Google Cloud sign-in."""
         label, provider = cli.GOOGLE_SERVICES[service]
         problem = auth.google_problem()
         if problem == auth.GOOGLE_INSTALL:
             self.say(problem, "dim")
-            return
+            return False
         places = self.ask_places(service, label)
         if places is None:
-            return
+            return False
         dropped = session.set_default_provider(provider, session.service_settings(service, places))
         gone = f" (removed the previous provider's {', '.join(dropped)})" if dropped else ""
         self.say(f"New sessions use {label} in the project {places['project']}{gone}.", "ok")
         if problem:
             self.say(problem, "dim")
+        return True
 
-    def login_key(self, service: str, default: bool = False) -> bool:
+    def login_key(self, service: str, default: bool = False, *, direct: bool = False, replace: bool = False) -> bool:
         """Ask for an API key without showing it and save it in auth.json: it goes from the masked field to the
         store and is never printed, logged or put in the input's history. *default*: the service was picked by
         name, so new sessions use it without a second question."""
@@ -3745,6 +3890,13 @@ class Interactive:
             if not (model or "").strip():
                 return False
             model = model.strip()
+        if direct and not replace and providers.api_key(name):
+            extra = {**session.service_settings(service, places, model), "auth": "api_key", "api_key_env": name}
+            session.set_default_provider(str(provider), extra)
+            if model:
+                session.save_setting("model", model)
+            self.say(f"Using your existing {label} API key. /login {service} --replace changes it.", "dim")
+            return True
         where = short_path(auth.Store().path)
         key = self.secret(f"{label} API key", f"Paste or type it; it is not shown. It is saved in {where}, which "
                                               "only your account can read.")
@@ -3752,7 +3904,9 @@ class Interactive:
             self.say("No key given; nothing was saved.", "dim")
             return False
         said, other_default = cli.save_key(label, provider, name, key, default=default, service=service,
-                                           places=places, model=model)
+                                           places=places, model=model, auth_mode="api_key")
+        if direct and model:
+            session.save_setting("model", model)
         del key
         self.say(f"{label} API key saved in {where}.", "ok")
         for line in said[1:]:
@@ -3763,7 +3917,8 @@ class Interactive:
                 ("Yes", f"new sessions use {label} and its models"),
                 ("No", f"keep the provider you have; `freehand --provider {provider}` uses this key")],
                 filterable=False) == 0:
-            dropped = session.set_default_provider(str(provider), session.service_settings(service, places, model))
+            extra = {**session.service_settings(service, places, model), "auth": "api_key", "api_key_env": name}
+            dropped = session.set_default_provider(str(provider), extra)
             where = short_path(session.settings_path())
             gone = f" (removed the previous provider's {', '.join(dropped)} from {where})" if dropped else ""
             self.say(f"New sessions use {label}{gone}.", "dim")

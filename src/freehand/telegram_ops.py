@@ -168,7 +168,8 @@ def run(args: argparse.Namespace) -> int:
         if api is not None:
             text = text.replace(api.token, "[Telegram token hidden]")
         if isinstance(exc, telegram.TelegramError):
-            print(json.dumps({"error": text, "code": exc.code, "retry_after": exc.retry_after}), file=sys.stderr)
+            print(json.dumps({"error": text, "code": exc.code, "retry_after": exc.retry_after,
+                              "transient": exc.transient}), file=sys.stderr)
         else:
             print(f"Freehand Telegram: {text}", file=sys.stderr)
         return 1

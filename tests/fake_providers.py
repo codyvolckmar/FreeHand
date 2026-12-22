@@ -31,7 +31,8 @@ class _Server:
 
             def do_GET(self):
                 if self.path == "/v1/models" and hasattr(srv, "models"):
-                    send_json(self, 200, {"data": [{"id": model} for model in srv.models]})
+                    models = [{"id": model} if isinstance(model, str) else model for model in srv.models]
+                    send_json(self, 200, {"data": models})
                 else:
                     self.send_error(404)
 

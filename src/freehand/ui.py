@@ -3412,7 +3412,12 @@ class Interactive:
             if arg:
                 effort = self.agent.cfg.get("reasoning_effort")
                 self.set_config("model", arg)
-                for key, value in session.model_changes(self.agent.cfg, arg).items():
+                changes = session.model_changes(self.agent.cfg, arg)
+                if not changes.get("context_window"):
+                    cfg = dict(self.agent.cfg)
+                    self.wait("Reading model limits", lambda: refresh_model_metadata(cfg))
+                    changes = session.model_changes(self.agent.cfg, arg)
+                for key, value in changes.items():
                     self.set_session_config(key, value)
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
                 self.set_session_config("context_window", self.agent.cfg["context_window"])
@@ -3736,7 +3741,11 @@ class Interactive:
             config["model"] = model
             if config.get("gateway"):
                 config.update(session.gateway_route(model, config["gateway"]))
-            config.update(session.model_changes(config, model))
+            changes = session.model_changes(config, model)
+            if not changes.get("context_window"):
+                self.wait("Reading model limits", lambda: refresh_model_metadata(config))
+                changes = session.model_changes(config, model)
+            config.update(changes)
         provider = config["provider"]
         problem = session.credentials_problem(config)
         if problem:
@@ -4360,6 +4369,40 @@ def warm_models(cfg: dict[str, Any]) -> None:
     threading.Thread(target=fetch, name="freehand-models", daemon=True).start()
 
 
+def refresh_model_metadata(cfg: dict[str, Any], timeout: float = 5.0) -> bool:
+    """Cache the connection's model list so a chosen model gets its context window.
+
+    Discovery usually does this already; a model chosen from a saved list or typed by hand may not have been in a
+    fetched list yet. Failures leave the model usable without a window."""
+    provider = str(cfg.get("provider") or "openai-responses")
+    if provider == providers.COPILOT or cfg.get("auth") == "google" or session.uses_ollama(cfg):
+        return False
+    gw = cfg.get("gateway")
+    try:
+        if gw:
+            key = providers.api_key(str(gw.get("api_key_env") or ""))
+            session.refresh_models(key or "", str(gw["api_base"]), providers.RESPONSES, timeout=timeout)
+            return True
+        base = str(cfg.get("api_base") or "")
+        if provider == providers.ANTHROPIC:
+            key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
+            if not key:
+                return False
+            session.refresh_models(key, base, provider, timeout=timeout)
+            return True
+        official = base.rstrip("/") == providers.get(providers.RESPONSES).api_base
+        if provider == "openai-responses" and official and plan_signs(cfg):
+            session.refresh_models(auth.Store().access_token(), base, timeout=timeout)
+            return True
+        key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
+        if not (key or provider == "openai-chat" or cfg.get("auth") == "none"):
+            return False
+        session.refresh_models(key or "", base, provider, timeout=timeout)
+        return True
+    except Exception:  # noqa: BLE001 -- model choice must work even when discovery is offline or refused
+        return False
+
+
 def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     provider = str(cfg.get("provider") or "openai-responses")
     if provider == providers.COPILOT:
@@ -4369,8 +4412,9 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         return [m["slug"] for m in result["models"]]
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
-        return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
-                                                    str(gw["api_base"]))]
+        key = providers.api_key(str(gw.get("api_key_env") or ""))
+        models = session.refresh_models(key or "", str(gw["api_base"]), providers.RESPONSES, timeout=5)
+        return [m["slug"] for m in models if m.get("slug") and m.get("visibility", "list") == "list"]
     if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
                                             "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
@@ -4387,6 +4431,9 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
                                                 f"(or set ${cfg.get('api_key_env')}).")
         return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
+    if provider == "openai-chat" and not session.uses_ollama(cfg):
+        models = session.refresh_models(key or "", cfg["api_base"], provider, timeout=5)
+        return [m["slug"] for m in models if m.get("slug") and m.get("visibility", "list") == "list"]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
     return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
 

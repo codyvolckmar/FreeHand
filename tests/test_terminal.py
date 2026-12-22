@@ -645,7 +645,7 @@ def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path
     out = app.c.file.getvalue()
     assert "Credentials    ANTHROPIC_API_KEY saved · OPENAI_API_KEY in the environment" in out
     assert "Sandbox" not in out
-    assert "Extras         2 MCP servers (/mcp) · 1 skill (/skills)" in out
+    assert "Extras         2 MCP servers (/mcp) · 2 skills (/skills)" in out
     assert "sk-ant-saved" not in out and "sk-from-the-environment" not in out
 
 

@@ -18,7 +18,7 @@ def test_commands_come_from_files_skills_and_freehand_and_expand_with_their_argu
         "---\nname: deploy\ndescription: ship it\n---\nsteps")
 
     names = {c["name"]: c for c in usercommands.available(project, project=True, taken=["/review"])}
-    assert set(names) == {"init", "fix-issue", "deploy", "delegate"}         # /review is taken; a bad name is not
+    assert set(names) == {"init", "fix-issue", "deploy", "delegate", "tools"}  # /review is taken; a bad name is not
     assert names["fix-issue"]["description"] == "The project's own"          # the project's replaces the person's
     expected = "# The project's own\nFix it the project's way.\n\n42"
     assert usercommands.expand(project, "/fix-issue 42", project=True) == expected

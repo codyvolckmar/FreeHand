@@ -82,7 +82,13 @@ def model_files(model: str) -> tuple[list[Path], dict]:
             files.append(path)
     if len(files) != 1 and not (len(files) == 2 and shown.get("projector_info")):
         raise Unavailable("the model's GGUF components could not be resolved")
-    return files, shown.get("model_info") or {}
+    info = dict(shown.get("model_info") or {})
+    if "vision" in (shown.get("capabilities") or []):
+        info["freehand.requires_vision"] = True
+    projector_type = (shown.get("projector_info") or {}).get("clip.projector_type")
+    if isinstance(projector_type, str):
+        info["clip.projector_type"] = projector_type
+    return files, info
 
 
 def discovery() -> dict:
@@ -119,7 +125,7 @@ def process_args(pid: int) -> list[str]:
         return []
 
 
-def existing_server(status: dict, weights: Path) -> tuple[int, dict] | None:
+def existing_server(status: dict, weights: Path, projector: Path | None = None) -> tuple[int, dict] | None:
     """Reuse a matching loopback server only when the broker verifies its resident CUDA process."""
     foreign = status.get("foreign_gpu_processes") or {}
     pids = {int(key.split("@", 1)[0]) for key in foreign if key.split("@", 1)[0].isdigit()}
@@ -128,6 +134,9 @@ def existing_server(status: dict, weights: Path) -> tuple[int, dict] | None:
         model_path = argument(args, "-m", "--model")
         if not model_path or Path(model_path).resolve() != weights.resolve():
             continue
+        resident_projector = argument(args, "--mmproj")
+        if projector is not None and (not resident_projector or Path(resident_projector).resolve() != projector):
+            raise AccelerationConflict("The selected GGUF already has a server using a different vision projector.")
         identities = {key for key in foreign if key.startswith(f"{pid}@")}
         scope = {key.split("@", 1)[1] for key in identities}
         leased = any(lease.get("state") == "active" and identities <= set(lease.get("cuda_processes") or [])
@@ -354,7 +363,7 @@ def server_help(binary: str) -> str:
 
 
 def launch_args(binary: str, help_text: str, files: list[Path], model: str, context: int, port: int,
-                scope: list[str]) -> list[str]:
+                scope: list[str], projector_type: str = "") -> list[str]:
     # The broker exposes the reserved UUIDs as local CUDA device ordinals.
     devices = ",".join(f"CUDA{i}" for i in range(len(scope)))
     args = [binary, "-m", str(files[0]), "--alias", model, "--device", devices,
@@ -366,7 +375,15 @@ def launch_args(binary: str, help_text: str, files: list[Path], model: str, cont
         args.extend(["--lazy-mode", "off"])
     if len(files) == 2:
         args.extend(["--mmproj", str(files[1])])
+        if projector_type.startswith(("qwen2vl", "qwen2.5vl", "qwen25vl", "qwen3vl")):
+            if "--image-min-tokens" in help_text:
+                args.extend(["--image-min-tokens", "1024"])
     return args
+
+
+def verify_vision(props: dict, info: dict) -> None:
+    if info.get("freehand.requires_vision") and (props.get("modalities") or {}).get("vision") is not True:
+        raise Unavailable("llama-server did not initialize the model's vision capability")
 
 
 def effective_config(cfg: dict, url: str, props: dict, model_alias: str | None = None) -> dict:
@@ -469,9 +486,13 @@ def accelerated(agent: Any) -> Iterator[None]:
             locks.enter_context(model_lock(agent, files[0]))
             discovered = discovery()
             status = broker_status()
-            resident = existing_server(status, files[0])
+            resident = existing_server(status, files[0], files[1].resolve() if len(files) == 2 else None)
             if resident is not None:
                 port, props = resident
+                try:
+                    verify_vision(props, info)
+                except Unavailable as exc:
+                    raise AccelerationConflict(str(exc)) from exc
                 effective = effective_config(cfg, f"http://127.0.0.1:{port}", props, props["model_alias"])
                 report(agent, f"Reusing broker-leased llama.cpp on port {port} for {model}.")
             if effective is None:
@@ -514,7 +535,8 @@ def accelerated(agent: Any) -> Iterator[None]:
                 command.extend(["--vram-mib", str(budget)] if budget else ["--exclusive"])
                 for gpu in scope:
                     command.extend(["--gpu", gpu])
-                args = launch_args(binary, help_text, files, model, context, port, scope)
+                args = launch_args(binary, help_text, files, model, context, port, scope,
+                                   info.get("clip.projector_type", ""))
                 if budget:
                     # Keep a multimodal projector on the CPU in shared mode, outside the GPU graph's measured budget.
                     if len(files) == 2:
@@ -541,6 +563,7 @@ def accelerated(agent: Any) -> Iterator[None]:
                         healthy = False
                     if healthy:
                         props = local_json(port, "/props")
+                        verify_vision(props, info)
                         actual = props.get("default_generation_settings", {}).get("n_ctx")
                         if props.get("model_alias") != model or type(actual) is not int or actual <= 0:
                             raise Unavailable("llama-server did not report the selected model and context")
@@ -571,9 +594,13 @@ def accelerated(agent: Any) -> Iterator[None]:
                 agent.log(f"Template reasoning effort: {cfg.get('reasoning_effort')} → "
                           f"{effective.get('reasoning_effort') or 'default'}.")
             agent.cfg = effective
+            agent.accelerated_endpoint = {"api_base": effective["api_base"], "source": cfg["api_base"],
+                                          "model": model, "alias": props["model_alias"],
+                                          "weights": str(files[0].resolve())}
         yield
     finally:
         agent.cfg = cfg
+        agent.accelerated_endpoint = None
         try:
             if process is not None:
                 close(process)

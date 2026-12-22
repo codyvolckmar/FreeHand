@@ -27,10 +27,20 @@ def test_model_files_resolve_ollama_ggufs_and_projectors(tmp_path, monkeypatch):
     for file in (weights, projector):
         file.write_bytes(b"GGUF")
     shown = {"details": {"format": "gguf"}, "capabilities": ["completion", "vision", "tools"],
-             "modelfile": f"FROM {weights}\nFROM {projector}\n", "projector_info": {"model": "clip"},
+             "modelfile": f"FROM {weights}\nFROM {projector}\n",
+             "projector_info": {"clip.projector_type": "qwen3vl_merger"},
              "model_info": {"general.architecture": "some-architecture"}}
     monkeypatch.setattr(fast, "local_json", lambda port, path, body: shown)
-    assert fast.model_files("namespace/custom-model:quant") == ([weights, projector], shown["model_info"])
+    files, info = fast.model_files("namespace/custom-model:quant")
+    assert files == [weights, projector]
+    assert info == {**shown["model_info"], "freehand.requires_vision": True, "clip.projector_type": "qwen3vl_merger"}
+    args = fast.launch_args("llama-server", "--image-min-tokens", files, "model", 8192, 1234,
+                           [GPU_A], info["clip.projector_type"])
+    assert args[args.index("--mmproj") + 1] == str(projector)
+    assert args[args.index("--image-min-tokens") + 1] == "1024"
+    with pytest.raises(fast.Unavailable, match="vision capability"):
+        fast.verify_vision({"modalities": {"vision": False}}, info)
+    fast.verify_vision({"modalities": {"vision": True}}, info)
     shown["modelfile"] += "ADAPTER /another/blob\n"
     with pytest.raises(fast.Unavailable, match="adapter"):
         fast.model_files("namespace/custom-model:quant")
@@ -124,6 +134,9 @@ def test_turn_uses_actual_context_and_preserves_ollama_selection(launch):
         assert agent.cfg["context_window"] == 32768
         assert agent.cfg["max_output_tokens"] == 8192
         assert agent.cfg["request_extra"] == original["request_extra"]
+        assert agent.accelerated_endpoint["api_base"] == agent.cfg["api_base"]
+        assert agent.accelerated_endpoint["source"] == original["api_base"]
+    assert agent.accelerated_endpoint is None
     assert agent.cfg is original
     assert stopped == [proc]
 

@@ -34,6 +34,7 @@ BOT_FATHER = "https://t.me/BotFather"
 BOT_API_DOCS = "https://core.telegram.org/bots/api"
 PAIR_TTL = 600
 POLL_SECONDS = 10
+DRAFT_MAX_LAG = 3.0
 TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,200}\Z")
 USERNAME = re.compile(r"[A-Za-z0-9_]{3,64}\Z")
 METHOD = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
@@ -456,7 +457,7 @@ class Bridge:
         self.generation = record["generation"]
         self.stopped = threading.Event()
         self.paused = threading.Event()
-        self.events: queue.Queue[tuple[str, dict]] = queue.Queue()
+        self.events: queue.Queue[tuple[float, str, dict]] = queue.Queue()
         self.active_draft: int | None = None
         self.secret_pending = threading.Event()
         self.commands = {"/stop": "Interrupt the model", **(commands or {})}
@@ -488,7 +489,7 @@ class Bridge:
 
     def enqueue(self, kind: str, **data: Any) -> None:
         if self.paired and not self.stopped.is_set():
-            self.events.put((kind, data))
+            self.events.put((time.monotonic(), kind, data))
 
     def reply(self, text: str) -> None:
         self.enqueue("notice", message=text)
@@ -617,7 +618,7 @@ class Bridge:
                     self.notice(self, "Telegram message delivery restored.")
                 return result
             except TelegramError as exc:
-                if not exc.transient:
+                if not exc.transient or (preview and exc.code == 429):
                     raise
                 failures += 1
                 bounded = limit is not None and (preview or max_attempts is not None or exc.code != 429)
@@ -640,7 +641,7 @@ class Bridge:
         while not self.stopped.is_set():
             try:
                 try:
-                    kind, data = self.events.get(timeout=0.2)
+                    queued_at, kind, data = self.events.get(timeout=0.2)
                 except queue.Empty:
                     if waterfall is not None:
                         waterfall.tick()
@@ -664,7 +665,9 @@ class Bridge:
                     return value
 
                 waterfall.event(kind, redact(data))
-                waterfall.tick()
+                # Completed blocks are committed by event() while catching up. Drafts are only useful live.
+                if time.monotonic() - queued_at < DRAFT_MAX_LAG:
+                    waterfall.tick()
                 error = ""
             except (TelegramError, OSError, ValueError) as exc:
                 if self.stopped.is_set():

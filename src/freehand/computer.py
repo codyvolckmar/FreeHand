@@ -245,30 +245,31 @@ def view(path: Path | None) -> str:
     """Put an image (the newest screenshot or grid by default) into the session's transcript as a message of its
     own, in the session's API format: the edit the prompt describes for viewing an image, done in one command. The
     model sees it on its next step and can take it out again like anything else in its context."""
-    import base64
     import json
 
     from freehand.runtime import providers
+    from freehand.runtime.agent import image_part
     session = os.environ.get("FREEHAND_SESSION")
     if not session or not (Path(session) / "transcript.json").is_file():
         raise ComputerError("view works inside a Freehand session (FREEHAND_SESSION names it)")
+    screenshot = path is None
     path = path or newest()
     if path is None or not path.is_file():
-        raise ComputerError("no screenshot to view yet: run `screenshot` first")
-    data, mime = path.read_bytes(), "image/png"
-    if not data.startswith(b"\x89PNG"):
-        raise ComputerError(f"{path} is not a png image")
-    if shutil.which("convert"):
+        raise ComputerError("no image to view: provide a file or run `screenshot` first")
+    data = path.read_bytes()
+    part = image_part(data)
+    if part is None:
+        raise ComputerError(f"{path} is not a PNG, JPEG, GIF or WebP image")
+    if screenshot and shutil.which("convert"):
         # the transcript is sent again with every request: a JPEG of a screen is about a fifth of the PNG and as
         # legible
         small = subprocess.run(["convert", str(path), "-quality", "85", "jpg:-"], capture_output=True, timeout=30)
-        if small.returncode == 0 and small.stdout:
-            data, mime = small.stdout, "image/jpeg"
+        if small.returncode == 0 and (compressed := image_part(small.stdout)):
+            part = compressed
     transcript, config = Path(session) / "transcript.json", Path(session) / "config.json"
     cfg = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
     item = providers.get(cfg.get("provider")).user([
-        {"type": "input_text", "text": f"[screenshot {path.name}, viewed with freehand computer view]"},
-        {"type": "input_image", "image_url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")}])
+        {"type": "input_text", "text": f"[image {path.name}, viewed with freehand computer view]"}, part])
     doc = json.loads(transcript.read_text(encoding="utf-8"))
     doc["items"].append(item)
     tmp = transcript.with_suffix(".json.view")
@@ -336,7 +337,7 @@ def parser(prog: str = "freehand computer") -> argparse.ArgumentParser:
     g.add_argument("cells", nargs="?", default="")
     g.add_argument("--divisions", type=int, choices=(2, 3), default=3)
     sub.add_parser("wait", help="wait SECONDS, then look").add_argument("seconds", type=float)
-    sub.add_parser("view", help="see a screenshot as an image (the newest one, or PATH) from your next step") \
+    sub.add_parser("view", help="view a local image or the newest screenshot on your next step") \
         .add_argument("path", nargs="?", type=Path)
     return p
 
@@ -345,7 +346,7 @@ def main(argv: list[str], prog: str = "freehand computer") -> int:
     flags = [f for f in argv if f in ("--no-shot", "--no-text", "--view")]   # anywhere: before or after the action
     a = parser(prog).parse_args(flags + [f for f in argv if f not in flags])
     try:
-        if not available():
+        if a.action != "view" and not available():
             raise ComputerError("no display: set DISPLAY (or FREEHAND_DISPLAY for another one)")
         if a.action == "find":
             print(find(a.text))

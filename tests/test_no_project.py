@@ -90,9 +90,9 @@ def test_no_project_only_loads_personal_commands_and_skills(client, isolated_hom
     names = {c["name"] for c in client.request("/api/commands?no_project=1")[1]["commands"]}
     assert "personal" in names and "projectonly" not in names
     skills = client.request("/api/settings?no_project=1")[1]["skills"]
-    assert [s["name"] for s in skills] == ["personal"]
+    assert [s["name"] for s in skills] == ["tools", "personal"]
     status, data = client.request("/api/settings", {"project": None, "key": "web_theme", "value": "dark"})
-    assert status == 200 and [s["name"] for s in data["skills"]] == ["personal"]
+    assert status == 200 and [s["name"] for s in data["skills"]] == ["tools", "personal"]
     names = {c["name"] for c in client.request("/api/commands")[1]["commands"]}
     assert "projectonly" in names
 

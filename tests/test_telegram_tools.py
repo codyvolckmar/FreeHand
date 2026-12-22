@@ -135,7 +135,8 @@ def test_remote_attachment_is_delivered_to_model_with_on_demand_event_reference(
         drv.wait_idle()
         sent = json.dumps(model.requests)
         assert 'telegram event 2' in sent and 'Read the attachment' in sent
-        assert telegram.BOT_API_DOCS in sent and 'tools --help' in sent
+        assert str(session.TELEGRAM_TOOL_SKILL) in sent and str(session.TOOL_SKILL) in sent
+        assert telegram.BOT_API_DOCS not in sent
         assert 'file-ref' not in sent and FAKE_KEY not in sent
         assert 'Telegram' in drv.out and 'notes.txt' in drv.out
     finally:
@@ -248,3 +249,28 @@ def test_clipboard_unavailable_wayland_does_not_write_into_terminal(tmp_path, mo
     tui.copy_to_clipboard('hello', terminal)
     assert calls[0][0][0] == 'xclip' and calls[0][1]['stderr'] == subprocess.DEVNULL
     assert output[-1] == '\x1b]52;c;aGVsbG8=\x07'
+
+
+def test_tools_and_telegram_subskill_are_discoverable_in_the_paired_session(tmp_path, monkeypatch, capsys):
+    from freehand import usercommands
+
+    paired = session.create(tmp_path, interactive=True)
+    other = session.create(tmp_path, interactive=True)
+    pair(paired, tmp_path)
+    parent = session.read_skill(session.TOOL_SKILL)
+    child = session.read_skill(session.TELEGRAM_TOOL_SKILL)
+    assert parent["name"] == "tools" and child["name"] == "telegram-tools"
+    assert session.skills(tmp_path, project=False, session_dir=paired) == [parent, child]
+    assert session.skills(tmp_path, project=False, session_dir=other) == [parent]
+    assert session.skills(tmp_path / "elsewhere", project=False, session_dir=paired) == [parent]
+    assert str(session.TOOL_SKILL) in usercommands.expand(tmp_path, "/tools recall", session_dir=other)
+    assert usercommands.expand(tmp_path, "/telegram-tools send", session_dir=other) is None
+    assert str(session.TELEGRAM_TOOL_SKILL) in usercommands.expand(tmp_path, "/telegram-tools send", session_dir=paired)
+    monkeypatch.setenv("FREEHAND_SESSION", str(paired))
+    child_dir = tmp_path / "subdir"
+    child_dir.mkdir()
+    monkeypatch.chdir(child_dir)
+    assert cli.main(["skills"]) == 0
+    assert str(session.TELEGRAM_TOOL_SKILL) in capsys.readouterr().out
+    assert cli.main(["tools", "show", "telegram"]) == 0
+    assert json.loads(capsys.readouterr().out)["skill"] == str(session.TELEGRAM_TOOL_SKILL)

@@ -657,8 +657,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             return 2
         # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
         # text it stands for, as the terminal sends it
-        task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
-        (d / "task.md").write_text(session.context_block(cwd, project=trusted)
+        task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS, session_dir=d) or task.strip()
+        (d / "task.md").write_text(session.context_block(cwd, project=trusted, session_dir=d)
                                    + task + "\n", encoding="utf-8")
         rc, summary = ui.run_headless(d, console=console, json_out=json_out)
     if summary:
@@ -882,9 +882,13 @@ def cmd_trace(args: argparse.Namespace) -> int:
 def cmd_skills(args: argparse.Namespace) -> int:
     """The skills a session started here would be told about, and where they are looked for."""
     from freehand import session
-    cwd = Path.cwd()
+    directory = session.active_session_dir()
+    cwd = Path(session.info(directory).get("cwd") or Path.cwd()) if directory else Path.cwd()
     trusted = session.trust(cwd) is True
-    found = session.skills(cwd, project=trusted)
+    if directory:
+        cfg = runtime.read_json(directory / "config.json", {})
+        trusted = cfg.get("project_instructions", trusted) is not False if isinstance(cfg, dict) else trusted
+    found = session.skills(cwd, project=trusted, session_dir=directory)
     for s in found:
         print(f"{s['name']}  {s['description'][:100]}\n    {s['path']}")
     if not found:

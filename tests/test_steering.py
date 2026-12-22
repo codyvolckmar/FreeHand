@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import threading
 
+import pytest
+
 from fake_ws import FakeResponsesWS
-from fakes import call, load_runtime, make_session, say, transcript
+from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 
 
 def steerable_agent(tmp_path, url, **config):
@@ -102,3 +104,36 @@ def test_image_messages_wait_whole_and_later_text_does_not_overtake_them(tmp_pat
     agent.queue_message("withdraw", [image])
     assert agent.unqueue("withdraw")  # an image was never handed to the live transport
     assert agent.take_pending() == []
+
+
+@pytest.mark.parametrize("source", [None, "telegram"])
+def test_queued_message_preserves_run_budget_and_update_checkpoint(tmp_path, source):
+    srv = FakeResponses([[call("bash", 1, command="true")], [call("bash", 2, command="true")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, max_turns=3)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.queue_message("also check this", source=source)
+        agent.checkpoint_for_update = lambda: agent.meta["turn"] == 2
+        assert agent.submit("start") == ("update_checkpoint", "")
+        assert agent.meta["update_checkpoint"] == {"turn": 0, "bash_calls": 0}
+        assert agent.submit(None) == ("replied", "done")
+        assert agent.meta["turn"] == 3 and len(srv.requests) == 3
+        journal = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
+        queued = next(e for e in journal if e["kind"] == "user" and e.get("queued"))
+        assert queued.get("source") == source
+    finally:
+        srv.close()
+
+
+def test_resume_of_legacy_checkpoint_with_only_message_source(tmp_path):
+    srv = FakeResponses([[say("resumed")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.meta.update(status="update_checkpoint", update_checkpoint={"source": "telegram"})
+        agent.save_meta()
+        assert agent.submit(None) == ("replied", "resumed")
+    finally:
+        srv.close()

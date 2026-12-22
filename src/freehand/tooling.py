@@ -50,7 +50,8 @@ def telegram_tool(directory: Path | None) -> dict | None:
     except (OSError, ValueError):
         return None
     return {"name": "telegram", "description": "Paired Bot API, incoming events, files and media",
-            "usage": "freehand telegram --help", "documentation": telegram.BOT_API_DOCS}
+            "usage": "freehand telegram --help", "skill": str(session.TELEGRAM_TOOL_SKILL),
+            "documentation": telegram.BOT_API_DOCS}
 
 
 def configure(parser: argparse.ArgumentParser) -> None:

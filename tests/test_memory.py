@@ -76,3 +76,41 @@ def test_bundled_memory_uses_local_store_with_no_daemon(tmp_path, monkeypatch, c
     result = json.loads(capsys.readouterr().out)
     assert result["result"] == {"status": "reported"}
     assert result["revision"] == candidate
+
+
+def test_accelerated_claim_reader_checks_binding_and_uses_resident_model(tmp_path, monkeypatch):
+    pytest.importorskip("neural_commits_bridge")
+    from neural_commits_bridge import protocol
+    from freehand import local_inference, memory_native, session
+    from types import SimpleNamespace
+
+    cfg = {**session.with_default_connection({}), "model": "lab:q4"}
+    weights = tmp_path / "weights"
+    weights.touch()
+    endpoint = {"source": cfg["api_base"], "api_base": "http://127.0.0.1:34567/v1",
+                "model": "lab:q4", "alias": "resident", "weights": str(weights)}
+    monkeypatch.setenv("FREEHAND_ACCELERATED_ENDPOINT", json.dumps(endpoint))
+    monkeypatch.setattr(local_inference, "model_files", lambda _: ([weights], {}))
+    original_read = lambda *_: pytest.fail("The accelerated read must reuse its resident model")
+    store = SimpleNamespace(backend=SimpleNamespace(model="lab:q4", origin="http://127.0.0.1:11434",
+                            read=original_read, model_digest=lambda: "sha256:" + "a" * 64))
+    requests = []
+    result = {"value": "37 volts"}
+
+    def request(origin, path, value=None, **kwargs):
+        assert origin == "http://127.0.0.1:34567"
+        requests.append(path)
+        if path == "/props":
+            return {"model_alias": "resident", "model_path": str(weights)}
+        assert path == "/completion" and value["json_schema"]["properties"]["value"]["enum"] == ["37 volts"]
+        return {"content": json.dumps(result), "stop_type": "eos", "truncated": False}
+
+    monkeypatch.setattr(protocol, "request_json", request)
+    read = memory_native.claim_reader(store, protocol, cfg)
+    assert read({"value": "37 volts", "status": "verified"}, ["value"]) == result
+    assert requests == ["/props", "/completion", "/props"]
+    result["value"] = "wrong"
+    with pytest.raises(protocol.BridgeError, match="scoped claim check"):
+        read({"value": "37 volts"}, ["value"])
+    store.backend.model = "different:q4"
+    assert memory_native.claim_reader(store, protocol, cfg) is original_read

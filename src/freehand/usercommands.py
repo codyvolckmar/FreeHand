@@ -42,13 +42,14 @@ def command_dirs(cwd: Path, project: bool = True) -> list[Path]:
     return dirs
 
 
-def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str, str]]:
+def available(cwd: Path, project: bool = True, taken: Any = (), *,
+              session_dir: Path | None = None) -> list[dict[str, str]]:
     """Each command: name (without the /), description, kind ("builtin", "file" or "skill") and, for a file or a
     skill, its path. Names in *taken* (Freehand's own commands) are left out: those keep their meaning."""
     found: dict[str, dict[str, str]] = {}
     for name, (about, _) in BUILTIN.items():
         found[name] = {"name": name, "description": about, "kind": "builtin", "path": ""}
-    for skill in session.skills(cwd, project):
+    for skill in session.skills(cwd, project, session_dir=session_dir):
         name = skill["name"].lower()
         if NAME.fullmatch(name):
             found[name] = {"name": name, "description": skill["description"][:200] or "a skill",
@@ -69,13 +70,14 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
     return sorted((c for c in found.values() if c["name"] not in gone), key=lambda c: c["name"])
 
 
-def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str | None:
+def expand(cwd: Path, text: str, project: bool = True, taken: Any = (), *,
+           session_dir: Path | None = None) -> str | None:
     """The message a `/name words` stands for, or None when no such command is here."""
     head, _, rest = text.strip().partition(" ")
     if not head.startswith("/"):
         return None
     name, args = head[1:].lower(), rest.strip()
-    command = next((c for c in available(cwd, project, taken) if c["name"] == name), None)
+    command = next((c for c in available(cwd, project, taken, session_dir=session_dir) if c["name"] == name), None)
     if command is None:
         return None
     if command["kind"] == "builtin":

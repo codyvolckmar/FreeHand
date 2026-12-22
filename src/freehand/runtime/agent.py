@@ -72,7 +72,7 @@ StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamIn
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
 
-VERSION = "0.1.31"
+VERSION = "0.1.32"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
@@ -1672,6 +1672,9 @@ class Agent:
         env["FREEHAND_SESSION"] = str(self.h)
         env["FREEHAND_ACTIVE_MODEL"] = str(self.cfg.get("model") or "")
         env["FREEHAND_ACTIVE_EFFORT"] = str(self.cfg.get("reasoning_effort") or "")
+        env.pop("FREEHAND_ACCELERATED_ENDPOINT", None)
+        if endpoint := getattr(self, "accelerated_endpoint", None):
+            env["FREEHAND_ACCELERATED_ENDPOINT"] = json.dumps(endpoint)
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
@@ -1861,13 +1864,15 @@ class Agent:
 
     def _run_turn(self, interactive: bool, *, checkpoint: dict[str, int] | None = None) -> tuple[str, str]:
         # Keep session-wide turn numbers while giving each run its own loop budget.
-        origin = checkpoint or {"turn": self.meta["turn"], "bash_calls": self.meta["bash_calls"]}
+        run_origin = {"turn": self.meta["turn"], "bash_calls": self.meta["bash_calls"]}
+        if isinstance(checkpoint, dict) and all(type(checkpoint.get(key)) is int for key in run_origin):
+            run_origin = {key: checkpoint[key] for key in run_origin}
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
         while True:
             m = self.meta
-            if m["turn"] - origin["turn"] >= int(self.cfg.get("max_turns") or 10**9):
+            if m["turn"] - run_origin["turn"] >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
@@ -1877,9 +1882,9 @@ class Agent:
             self.deliver_agent_mail()
             for text, images, source in self.take_pending_with_source():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                origin = {"source": source} if source else {}
-                self.journal("user", text=text, queued=True, images=len(images), **origin)
-                self.observe("delivered", text=text, images=images, **origin)
+                delivery = {"source": source} if source else {}
+                self.journal("user", text=text, queued=True, images=len(images), **delivery)
+                self.observe("delivered", text=text, images=images, **delivery)
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
@@ -2054,7 +2059,7 @@ class Agent:
             if not calls and resp.get("status") != "incomplete":
                 return ("replied" if interactive else "done"), reply
             if interactive and self.checkpoint_for_update and self.checkpoint_for_update():
-                self.meta["update_checkpoint"] = origin
+                self.meta["update_checkpoint"] = run_origin
                 return "update_checkpoint", ""
 
 

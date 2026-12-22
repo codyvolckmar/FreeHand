@@ -1469,10 +1469,8 @@ class Interactive:
         bridge = self.telegram_bridge
         if bridge is not None and bridge.paired and self.telegram_seed != bridge.generation:
             self.telegram_seed = bridge.generation
-            command = session.own_command()
-            self.agent.notes.append(f"[harness] Telegram is connected. `{command} telegram --help` provides the paired "
-                                    f"Bot API, incoming events and file transfers; docs: {telegram.BOT_API_DOCS}. "
-                                    f"Use `{command} tools --help` to store and register reusable shell tools.")
+            self.agent.notes.append(f"[harness] Telegram is connected. Read {session.TELEGRAM_TOOL_SKILL} for the "
+                                    f"paired bot API, events and files. Read {session.TOOL_SKILL} for reusable tools.")
 
     def ensure_telegram(self) -> None:
         if self.telegram_seen == self.dir.name:
@@ -1752,6 +1750,7 @@ class Interactive:
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
         self.fresh = not self.resumed or not self.agent.items
+        session.advertise_tools(self.agent)
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
@@ -2400,7 +2399,8 @@ class Interactive:
         model_text: str | None = None
         if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
             # a command of your own, a skill by name, /init or /review: its text is the message
-            model_text = usercommands.expand(self.cwd, stripped, project=self.trusted(), taken=COMMANDS)
+            model_text = usercommands.expand(self.cwd, stripped, project=self.trusted(), taken=COMMANDS,
+                                             session_dir=self.dir)
         if model_text is None and re.fullmatch(r"/[a-z0-9_-]+", cmd):
             near = difflib.get_close_matches(cmd, list(self.menu_commands()), n=1)
             self.renderer.command(stripped, **({"source": source} if source else {}))
@@ -2509,7 +2509,7 @@ class Interactive:
         """The `/` menu: Freehand's commands, then the ones that are messages (yours, the project's when it is
         trusted, the skills by name, /init and /review)."""
         mine = {"/" + c["name"]: c["description"] + (" (skill)" if c["kind"] == "skill" else "")
-                for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
+                for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS, session_dir=self.dir)}
         return {**COMMANDS, **mine}
 
     def load_goal(self) -> None:
@@ -2866,7 +2866,7 @@ class Interactive:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
         if self.fresh and text is not None:
-            text = session.context_block(self.cwd, project=self.trusted()) + text
+            text = session.context_block(self.cwd, project=self.trusted(), session_dir=self.dir) + text
             self.fresh = False
         t0 = time.time()
         try:
@@ -3349,7 +3349,7 @@ class Interactive:
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
                      (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
         servers = len(mcp.servers(session.load_settings()))
-        skills = len(session.skills(self.cwd, cfg.get("project_instructions", True) is not False))
+        skills = len(session.skills(self.cwd, cfg.get("project_instructions", True) is not False, session_dir=self.dir))
         grid.add_row("Extras", f"{servers} MCP server{'s' * (servers != 1)} (/mcp) · "
                                f"{skills} skill{'s' * (skills != 1)} (/skills)")
         grid.add_row("Session", short_path(self.dir))
@@ -3529,7 +3529,7 @@ class Interactive:
             else:
                 self.say("Your edits are sent with the next message (an invalid edit is reported and ignored).", "dim")
         elif cmd == "/skills":
-            found = session.skills(self.cwd, self.agent.cfg.get("project_instructions", True) is not False)
+            found = session.skills(self.cwd, self.trusted(), session_dir=self.dir)
             grid = Table.grid(padding=(0, 2))
             grid.add_column(style="accent", no_wrap=True)
             grid.add_column(style="dim")
@@ -4544,6 +4544,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
+            session.advertise_tools(agent)
             agent.cfg.update(overrides or {})
             problem = session.credentials_problem(agent.cfg)
             if not problem and session.uses_ollama(agent.cfg) and not agent.cfg.get("model"):
@@ -4556,7 +4557,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 return 2, ""
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
-            message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
+            message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS,
+                                          session_dir=session_dir) or message
             status, summary = agent.submit(message)       # leaves the session idle, for the next message
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except KeyboardInterrupt:

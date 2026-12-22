@@ -122,3 +122,19 @@ def test_view_puts_the_newest_screenshot_into_the_transcript_in_the_sessions_for
     monkeypatch.delenv("FREEHAND_SESSION")
     with pytest.raises(computer.ComputerError):
         computer.view(None)
+
+
+def test_view_accepts_local_jpeg_without_display(tmp_path, monkeypatch, capsys):
+    import json
+
+    monkeypatch.setattr(computer, "available", lambda: False)
+    monkeypatch.setenv("FREEHAND_SESSION", str(tmp_path))
+    (tmp_path / "config.json").write_text(json.dumps({"provider": "openai-chat"}))
+    transcript = tmp_path / "transcript.json"
+    transcript.write_text('{"items": []}')
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"\xff\xd8\xffsynthetic")
+    assert computer.main(["view", str(photo)]) == 0
+    assert "next step" in capsys.readouterr().out
+    part = json.loads(transcript.read_text())["items"][0]["content"][-1]
+    assert part["type"] == "image_url" and part["image_url"]["url"].startswith("data:image/jpeg;base64,")

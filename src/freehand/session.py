@@ -1090,10 +1090,37 @@ def read_skill(path: Path, *, discover_only: bool = False) -> dict[str, Any] | N
             "model_invocation": not discover_only and _model_invocation(meta.get("disable-model-invocation"))}
 
 
-def skills(cwd: Path, project: bool = True) -> list[dict[str, Any]]:
-    """On-demand MCP skills, then the usual user and trusted project skill directories."""
+TOOL_SKILL = Path(__file__).resolve().parent / "skills" / "tools" / "SKILL.md"
+TELEGRAM_TOOL_SKILL = TOOL_SKILL.parent / "telegram" / "SKILL.md"
+
+
+def active_session_dir() -> Path | None:
+    if not os.environ.get("FREEHAND_SESSION"):
+        return None
+    from freehand import telegram_ops
+    try:
+        return telegram_ops.active_directory()
+    except (OSError, ValueError):
+        return None
+
+
+def skills(cwd: Path, project: bool = True, *, session_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Built-in tools, on-demand MCP skills, then user and trusted project skill directories."""
     from freehand import mcp
     found: dict[str, dict[str, Any]] = {}
+    if skill := read_skill(TOOL_SKILL):
+        found[skill["name"]] = skill
+    directory = session_dir or active_session_dir()
+    if directory is not None:
+        from freehand import telegram, telegram_ops
+        store = telegram.Pairings()
+        if store.path.is_file():
+            try:
+                record = telegram_ops.binding(directory, store)
+            except (OSError, ValueError):
+                record = {}
+            if record.get("cwd") == str(cwd.resolve()) and (skill := read_skill(TELEGRAM_TOOL_SKILL)):
+                found[skill["name"]] = skill
     for spec in mcp.servers(load_settings()).values():
         path = mcp.skill_path(spec)
         if path and (skill := read_skill(path, discover_only=True)):
@@ -1105,6 +1132,12 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, Any]]:
     return list(found.values())
 
 
+def advertise_tools(agent: Any) -> None:
+    if agent.items and agent.meta.get("tool_skill_advertised") != str(TOOL_SKILL):
+        agent.notes.append(f"[harness] Read {TOOL_SKILL} when creating or recalling reusable tools.")
+    agent.meta["tool_skill_advertised"] = str(TOOL_SKILL)
+
+
 def _model_invocation(value: str | None) -> bool:
     """Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
     frontmatter keeps it out of the model's context while leaving it available to the person as a slash command."""
@@ -1112,11 +1145,11 @@ def _model_invocation(value: str | None) -> bool:
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
-                  mcp_names: list[str] | None = None) -> str:
+                  mcp_names: list[str] | None = None, *, session_dir: Path | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
-    Nothing is added for what is not there, so a session without these files starts as it always did."""
+    Built-in tool skills are available in every folder."""
     parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
@@ -1125,17 +1158,15 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
         parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')
-    listed = [s for s in skills(cwd, project) if s["model_invocation"]]
+    listed = [s for s in skills(cwd, project, session_dir=session_dir) if s["model_invocation"]]
     if listed:
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
-        parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
+        parts.append("<skills>\nInstructions for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
     from freehand import mcp
     names = mcp.advertised_names(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
-    own = own_command()
-    parts.append(f"Reusable shell tools: `{own} tools list` discovers tools; `{own} tools --help` covers registration.")
     if computer_on():
         from freehand import computer
         parts.append(computer.note(own_command() + " computer"))

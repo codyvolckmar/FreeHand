@@ -358,7 +358,7 @@ def test_local_browser_setup_is_opt_in_and_scoped(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(cli.subprocess, "run", check)
     before = session.context_block(tmp_path)
     assert cli.main(["mcp", "browser", "--playwright", str(cli_path), "--executable", str(tmp_path / "none")]) == 2
-    assert session.skills(tmp_path) == []
+    assert session.skills(tmp_path) == [session.read_skill(session.TOOL_SKILL)]
     assert cli.main(["mcp", "browser", "--playwright", str(cli_path), "--executable", sys.executable]) == 0
     spec = mcp.servers(session.read_settings())[mcp.LOCAL_BROWSER]
     assert "--isolated" in spec["args"] and "--headless" in spec["args"]
@@ -367,7 +367,7 @@ def test_local_browser_setup_is_opt_in_and_scoped(tmp_path, monkeypatch, capsys)
     assert session.context_block(tmp_path) == before
     assert mcp.advertised_names({"local-browser": spec, "legacy": {"command": "legacy"}}) == ["legacy"]
     assert [(skill["name"], skill["model_invocation"]) for skill in session.skills(tmp_path)] == [
-        ("local-browser", False)]
+        ("tools", True), ("local-browser", False)]
     assert "Registered local-browser (headless)" in capsys.readouterr().out
     monkeypatch.setenv("FREEHAND_SESSION", "/session/a")
     a = mcp._socket_path(mcp.LOCAL_BROWSER, spec)

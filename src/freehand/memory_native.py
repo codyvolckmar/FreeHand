@@ -50,6 +50,68 @@ def local_model(config, protocol):
     return "http://127.0.0.1:11434", None
 
 
+def active_config(config):
+    if config is not None:
+        return config
+    directory = session.active_session_dir()
+    if directory is not None:
+        return json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    return session.with_default_connection(session.read_settings())
+
+
+def claim_reader(store, protocol, config):
+    """Route scoped readback to the resident, digest-bound model during an accelerated turn."""
+    raw = os.environ.get("FREEHAND_ACCELERATED_ENDPOINT")
+    if not raw:
+        return store.backend.read
+    from freehand import local_inference
+    from freehand.contextwindow import tagged
+
+    endpoint = json.loads(raw)
+    backend = store.backend
+    config = active_config(config)
+    source, model = local_model(config, protocol)
+    if not model or tagged(model) != backend.model or source != backend.origin:
+        return backend.read
+    if tagged(endpoint["model"]) != backend.model or endpoint["source"] != config.get("api_base"):
+        raise MemoryError("The active accelerated model differs from the memory catalog's binding.")
+    origin = protocol.loopback_origin(endpoint["api_base"].removesuffix("/v1"))
+
+    def inspect_binding():
+        digest = backend.model_digest()
+        files, _ = local_inference.model_files(backend.model)
+        properties = protocol.request_json(origin, "/props", timeout=8)
+        protocol.require(properties.get("model_alias") == endpoint["alias"]
+                         and Path(properties.get("model_path", "")).resolve() == files[0].resolve()
+                         and str(files[0].resolve()) == endpoint["weights"],
+                         "the accelerated model no longer matches the memory binding", 409)
+        return digest
+
+    def read(record, fields):
+        protocol.fields_of(fields)
+        observed = inspect_binding()
+        expected = {field: record[field] for field in fields}
+        schema = {"type": "object", "properties": {
+            field: {"type": "string", "enum": [value]} for field, value in expected.items()
+        }, "required": list(fields), "additionalProperties": False}
+        budget = max(64, len(json.dumps(expected, ensure_ascii=False).encode("utf-8")) + 32)
+        response = protocol.request_json(origin, "/completion", {
+            "prompt": "Return a JSON object containing only the requested claim fields.",
+            "json_schema": schema, "temperature": 0, "n_predict": budget, "stream": False,
+            "response_fields": ["content", "stop_type", "truncated"],
+        })
+        protocol.require(response.get("stop_type") == "eos" and not response.get("truncated"),
+                         "llama.cpp did not finish the pinned request", 502)
+        try:
+            output = json.loads(response["content"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise protocol.BridgeError(502, "llama.cpp returned invalid structured output") from error
+        protocol.require(output == expected, "llama.cpp output failed the scoped claim check", 502)
+        protocol.require(inspect_binding() == observed, "the model digest changed during inference", 409)
+        return output
+
+    return read
+
 def select_model(origin, preferred, protocol):
     if preferred:
         return preferred
@@ -85,7 +147,7 @@ def access(endpoint, payload=None, *, config=None):
                 raise MemoryError("There are no published memory revisions.")
             with initialization_lock(path.parent):
                 if not path.exists():
-                    settings = config if config is not None else session.with_default_connection(session.read_settings())
+                    settings = active_config(config)
                     origin, preferred = local_model(settings, protocol)
                     requested = (payload.get("model") or preferred) if endpoint == "/init" else preferred
                     model = select_model(origin, requested, protocol)
@@ -110,10 +172,11 @@ def access(endpoint, payload=None, *, config=None):
         if endpoint == "/v1/claims/read":
             fields = protocol.fields_of(payload["fields"])
             ref, revision = store.resolve(payload["scope"])
-            result = store.backend.read(revision, fields)
+            result = claim_reader(store, protocol, config)(revision, fields)
             return dict(scope=revision["scope"], revision=ref["head"], epoch=ref["epoch"], result=result)
         if endpoint == "/approve":
-            return store.approve(payload["candidate"], receipt_file(payload["receipt"]))
+            return store.approve(payload["candidate"], receipt_file(payload["receipt"]),
+                                 admit=claim_reader(store, protocol, config))
         if endpoint == "/rollback":
             return store.rollback(payload["scope"], payload["target"], epoch=payload["epoch"])
         raise MemoryError("Unknown native memory operation.")

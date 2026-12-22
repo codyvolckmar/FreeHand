@@ -711,7 +711,8 @@ class Hub:
         project = (c.agent.cfg.get("project_instructions", True) is not False if c
                    else cwd is not None and session.trust(cwd) is True)
         return [{k: cmd[k] for k in ("name", "description", "kind")}
-                for cmd in usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS)]
+                for cmd in usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS,
+                                                 session_dir=c.dir if c else None)]
 
     def expand(self, c: Controller, text: str) -> str:
         """A message that starts with the name of a command (`/review this`): the text it stands for. Anything else
@@ -719,7 +720,7 @@ class Hub:
         if not text.lstrip().startswith("/"):
             return text
         project = c.agent.cfg.get("project_instructions", True) is not False
-        return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS) or text
+        return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS, session_dir=c.dir) or text
 
     def pictures(self, c: Controller, names: Any) -> list[tuple[str, bytes]]:
         """Images kept with the session, by name, to send again (a message tried again or edited)."""

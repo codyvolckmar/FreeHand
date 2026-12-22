@@ -5,6 +5,7 @@ import json
 import queue
 import stat
 import threading
+import time
 
 import pytest
 
@@ -383,3 +384,30 @@ def test_paired_bots_reconnect_to_their_own_folders(tmp_path, monkeypatch):
         for drv, _, _ in reversed(drivers):
             drv.quit()
         model.close()
+
+
+def test_bridge_skips_stale_drafts_and_resumes_live_streaming(tmp_path):
+    store = telegram.Pairings(tmp_path)
+    record, code = store.pair("s", str(tmp_path), FAKE_KEY, BOT)
+    assert store.claim("s", record["generation"], message(1, code))[0] == "paired"
+    bot = FakeBot(FAKE_KEY)
+    bridge = telegram.Bridge(store, "s", store.get("s"), lambda *_: None, lambda *_: None, api=bot)
+    stale = time.monotonic() - telegram.DRAFT_MAX_LAG - 1
+    bridge.events.put((stale, "model_call", {}))
+    for text in ("Old ", "thought"):
+        bridge.events.put((stale, "stream", {"event": "response.reasoning_summary_text.delta", "data": {"delta": text}}))
+    bridge.events.put((stale, "stream", {"event": "response.reasoning_summary_part.done"}))
+    bridge.events.put((stale, "stream", {"event": "response.output_text.delta", "data": {"delta": "Old answer"}}))
+    bridge.events.put((stale, "stream", {"event": "response.completed"}))
+    bridge.events.put((stale, "turn_end", {"status": "replied", "summary": "Old answer"}))
+    try:
+        bridge.start()
+        wait_until(lambda: bot.sent("Turn complete"), what="catching up with completed blocks")
+        assert bot.sent("Old thought") and bot.sent("Old answer")
+        assert not any("Draft" in method for method, _ in bot.calls)
+        bridge.enqueue("model_call")
+        bridge.enqueue("stream", event="response.reasoning_summary_text.delta", data={"delta": "Live thought"})
+        wait_until(lambda: any("Draft" in method and "Live thought" in str(fields) for method, fields in bot.calls),
+                   what="resumed live draft")
+    finally:
+        bridge.close()

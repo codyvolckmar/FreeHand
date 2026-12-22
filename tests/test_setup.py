@@ -218,7 +218,7 @@ def test_ollama_setup_leaves_no_session_without_a_model(tmp_path, monkeypatch, c
 def test_the_persons_own_instructions_come_before_the_projects(tmp_path, isolated_home):
     (tmp_path / "AGENTS.md").write_text("project rules")
     plain = session.context_block(tmp_path)
-    assert "user_instructions" not in plain and "<skills>" not in plain       # nothing there, nothing added
+    assert "user_instructions" not in plain and str(session.TOOL_SKILL) in plain
     isolated_home.mkdir(parents=True, exist_ok=True)
     (isolated_home / "AGENTS.md").write_text("always answer in French\n")
     block = session.context_block(tmp_path)
@@ -241,6 +241,7 @@ def test_skills_are_named_with_their_description_and_the_projects_only_in_a_trus
 
     found = session.skills(tmp_path)
     assert [(s["name"], s["description"]) for s in found] == [
+        ("tools", session.read_skill(session.TOOL_SKILL)["description"]),
         ("release", "Cut a release: tag, build, publish."), ("db-migrations", "Write and test a schema migration")]
     block = session.context_block(tmp_path)
     assert f"- release: Cut a release: tag, build, publish. ({mine / 'SKILL.md'})" in block

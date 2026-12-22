@@ -151,7 +151,7 @@ def test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows(tmp_path, m
         seen = []
         monkeypatch.setattr(question, "invalidate", lambda: seen.append(1))
         drv.app.refresh()                                               # what a print into the log calls
-        assert seen
+        wait_until(lambda: seen, what="picker redraw on its event loop")
         drv.send("\x1b")
         back(drv)
         drv.wait_idle()
@@ -1015,3 +1015,41 @@ def test_the_model_list_is_kept_and_fetched_again_behind_it_when_old(monkeypatch
     ui.warm_models(other)
     wait_until(lambda: ui.models_key(other) in ui._models_seen, what="the warm fetch")
     assert len(calls) == 3
+
+
+def test_background_redraw_drops_callback_when_prompt_event_loop_closes():
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.input import DummyInput
+
+    app = Application(input=DummyInput(), output=DummyOutput())
+    scheduled = []
+
+    class ClosingLoop:
+        def call_soon_threadsafe(self, callback):
+            scheduled.append(callback)
+            app.loop = None
+
+    app.loop = ClosingLoop()
+    app._is_running = True
+    tui.request_redraw(app)
+    assert len(scheduled) == 1
+    scheduled[0]()  # The old loop's callback may run during shutdown.
+
+
+def test_prefill_progress_survives_a_prompt_loop_closing():
+    area, _ = footer(150)
+
+    class ClosedLoop:
+        def call_soon_threadsafe(self, *args):
+            raise RuntimeError("Event loop is closed")
+
+    area.app.loop = ClosedLoop()
+    area.app._is_running = True
+    area.set_prefill_progress((100, 1000))
+    area.set_prefill_progress((300, 1000))
+    area.app.loop = None
+    area.app._is_running = False
+    area._queue_prefill_progress((500, 1000))
+    assert "50% of 1,000 tokens" in plain(area._footer())
+    area.set_prefill_progress(None)
+    assert "context" in plain(area._footer())

@@ -2835,8 +2835,8 @@ class Interactive:
 
     def refresh(self) -> None:
         app = getattr(self.prompt, "app", None)
-        if app is not None and app.is_running:
-            app.invalidate()
+        if app is not None:
+            tui.request_redraw(app)
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
     def send(self, text: str | None, images: list[tuple[str, bytes]] | None = None,

@@ -88,11 +88,27 @@ def pad(text: str, width: int) -> str:
     return text + " " * max(width - get_cwidth(text), 0)
 
 
+def request_redraw(app: Application[Any]) -> None:
+    """Schedule invalidation on the loop that owns this screen, which can close between prompts."""
+    loop = app.loop
+    if not app.is_running or loop is None:
+        return
+
+    def redraw() -> None:
+        if app.loop is loop and app.is_running:
+            app.invalidate()
+
+    try:
+        loop.call_soon_threadsafe(redraw)
+    except RuntimeError:
+        # The input or modal closed while a background thread was producing output.
+        pass
+
+
 def redraw_questions() -> None:
     """A question on screen draws the log above it again: what the model prints while a picker is open shows."""
     for app in list(_questions):
-        if app.is_running:
-            app.invalidate()
+        request_redraw(app)
 
 
 def run_question(app: Application[Any], **kwargs: Any) -> Any:
@@ -814,13 +830,17 @@ class InputArea:
         """While the model works the activity line's light moves: redraw it often enough to look smooth."""
         while True:
             if self.host.busy and self.app.is_running:
-                self.app.invalidate()
+                request_redraw(self.app)
                 time.sleep(1 / 30)
             else:
                 time.sleep(0.1)
 
     # ---- state ------------------------------------------------------------------------------------------------- #
     def read(self, prefill: str | Document = "") -> str:
+        if self._prefill_timer is not None:
+            self._prefill_timer.cancel()
+            self._prefill_timer = None
+        self._prefill_progress = self._prefill_pending
         self.buffer.reset(prefill if isinstance(prefill, Document) else Document(prefill, len(prefill)))
         self.menu_closed, self.help = False, False
         self._text_changed()
@@ -919,14 +939,14 @@ class InputArea:
         def tick() -> None:
             try:
                 while self.slam is slam and not slam.done():
-                    self.app.invalidate()
+                    request_redraw(self.app)
                     time.sleep(1 / meter.REFRESH)
             finally:
                 if on_done:
                     on_done()
                 if self.slam is slam:
                     self.slam = None
-                self.app.invalidate()
+                request_redraw(self.app)
         threading.Thread(target=tick, daemon=True).start()
 
     def clear_input(self) -> None:
@@ -943,16 +963,19 @@ class InputArea:
             typed = self.buffer.text
             joined = text + ("\n\n" + typed if typed.strip() else "")
             self.buffer.restore_document(Document(joined, len(text)))
-            self.app.invalidate()
+            request_redraw(self.app)
         loop = getattr(self.app, "loop", None)
         if self.app.is_running and loop is not None:
-            loop.call_soon_threadsafe(put)
-        else:
-            put()
+            try:
+                loop.call_soon_threadsafe(put)
+                return
+            except RuntimeError:
+                pass
+        put()
 
     def flash(self, text: str, seconds: float = 4.0) -> None:
         self.flash_text, self.flash_until = text, time.time() + seconds
-        self.app.invalidate()
+        request_redraw(self.app)
 
     def shell_mode(self) -> bool:
         return self.buffer.text.startswith("!")
@@ -1430,11 +1453,18 @@ class InputArea:
         return [("class:dim", "? for shortcuts")]
 
     def set_prefill_progress(self, progress: tuple[int, int] | None) -> None:
+        self._prefill_pending = progress
         loop = self.app.loop
         if self.app.is_running and loop is not None:
-            loop.call_soon_threadsafe(self._queue_prefill_progress, progress)
-        else:
-            self._prefill_progress = progress
+            try:
+                loop.call_soon_threadsafe(lambda: self._queue_prefill_progress(self._prefill_pending))
+                return
+            except RuntimeError:
+                pass
+        if self._prefill_timer is not None:
+            self._prefill_timer.cancel()
+            self._prefill_timer = None
+        self._prefill_progress = progress
 
     def _queue_prefill_progress(self, progress: tuple[int, int] | None) -> None:
         self._prefill_pending = progress
@@ -1444,14 +1474,19 @@ class InputArea:
             self._draw_prefill()
         elif self._prefill_timer is None and self._prefill_progress != progress:
             delay = max(0.0, self._prefill_drawn_at + PREFILL_REFRESH - time.monotonic())
-            self._prefill_timer = asyncio.get_running_loop().call_later(delay, self._draw_prefill)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._draw_prefill()
+            else:
+                self._prefill_timer = loop.call_later(delay, self._draw_prefill)
 
     def _draw_prefill(self) -> None:
         self._prefill_timer = None
         if self._prefill_progress != self._prefill_pending:
             self._prefill_progress = self._prefill_pending
             self._prefill_drawn_at = time.monotonic()
-            self.app.invalidate()
+            request_redraw(self.app)
 
     def _footer(self) -> Fragments:
         """The model and a hint on the left; context and cost on the right. A row too short for all of it first

@@ -1,9 +1,13 @@
 """freehand-local updates: the registry's newest version, a daily background check that installs it, /update."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import stat
+import subprocess
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler
 
 import pytest
@@ -28,7 +32,16 @@ def registry(monkeypatch):
         def do_GET(self):  # noqa: N802
             state["hits"] += 1
             if self.path == "/freehand-local/latest":
-                send_json(self, 200, {"name": "freehand-local", "version": state["version"]})
+                data = {"name": "freehand-local", "version": state["version"]}
+                if "tarball" in state:
+                    digest = base64.b64encode(hashlib.sha512(state["tarball"]).digest()).decode()
+                    data["dist"] = {"tarball": f"http://127.0.0.1:{self.server.server_port}/tarball",
+                                    "integrity": state.get("integrity", f"sha512-{digest}")}
+                send_json(self, 200, data)
+            elif self.path == "/tarball" and "tarball" in state:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(state["tarball"])
             else:
                 send_json(self, 404, {"error": "not found"})
 
@@ -70,7 +83,8 @@ def test_versions_compare_as_numbers():
 def test_update_installs_the_newest_release_with_npm(registry, npm):
     rc, said = selfupdate.update_now()
     assert rc == 0
-    assert npm.read_text().split() == ["install", "-g", f"freehand-local@{registry['version']}"]
+    assert npm.read_text().split() == ["install", "-g", "--prefer-online", "--registry", selfupdate.registry(),
+                                      f"freehand-local@{registry['version']}"]
     assert registry["version"] in said and "next launch" in said
     assert selfupdate.read_state()["installed"] == registry["version"]
 
@@ -242,5 +256,34 @@ def test_update_targets_the_launchers_actual_npm_prefix(monkeypatch, tmp_path):
     prefix = tmp_path / "user npm"
     monkeypatch.setenv("FREEHAND_NPM_PREFIX", str(prefix))
     assert selfupdate.install_command("9.8.7") == [
-        "npm", "install", "-g", "--prefix", str(prefix), "freehand-local@9.8.7",
+        "npm", "install", "-g", "--prefix", str(prefix), "--prefer-online", "--registry", selfupdate.registry(),
+        "freehand-local@9.8.7",
     ]
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_update_recovers_from_stale_npm_manifest_with_verified_tarball(registry, npm, monkeypatch, corrupt):
+    registry["tarball"] = b"synthetic release contents"
+    if corrupt:
+        registry["integrity"] = "sha512-incorrect"
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(command, 1, "", "npm error code ETARGET\n"
+                                               "npm error notarget No matching version found for "
+                                               f"freehand-local@{registry['version']}.")
+        assert "--prefer-online" in command
+        path = Path(command[-1])
+        assert path.read_bytes() == registry["tarball"]
+        return subprocess.CompletedProcess(command, 0, "changed 1 package", "")
+
+    monkeypatch.setattr(selfupdate.subprocess, "run", run)
+    code, message = selfupdate.update_now()
+    if corrupt:
+        assert code == 1 and "integrity check" in message and "ETARGET" in message
+        assert len(commands) == 1
+    else:
+        assert code == 0 and selfupdate.read_state()["installed"] == registry["version"]
+        assert len(commands) == 2 and not Path(commands[-1][-1]).exists()
